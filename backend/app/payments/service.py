@@ -1,8 +1,9 @@
 """Payment execution. Only this module (never the LLM) can create or capture PayPal orders."""
+import logging
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.approvals import service as approvals
@@ -16,6 +17,7 @@ from app.services import proposals as proposal_svc
 from app.services import state_machine as sm
 from app.services import trust
 
+log = logging.getLogger("trustloop.payments")
 Q = Decimal("0.01")
 
 
@@ -70,18 +72,27 @@ def revalidate_for_execution(db: Session, p: PurchaseProposal) -> Approval:
     return a
 
 
+def _reuse_existing_order(db: Session, p: PurchaseProposal, user_id: str, existing: PaymentOrder) -> dict:
+    """Hand back an order that already exists for this proposal, but only if it really is this user's order for this proposal."""
+    if existing.proposal_id != p.id or existing.user_id != user_id or p.user_id != user_id:
+        raise ServiceError(409, "order_conflict", "The payment order does not belong to this proposal.")
+    if p.state == S.PAYPAL_ORDER_CREATED.value and existing.status == "CREATED":
+        revalidate_for_execution(db, p)
+        return _order_view(existing)  # idempotent: same order, no second PayPal order
+    revalidate_for_execution(db, p)  # unchanged behaviour: state/authorization problems are reported before "order exists"
+    raise ServiceError(409, "order_exists", "A payment order already exists for this proposal.")
+
+
 def create_order(db: Session, user_id: str, proposal_id: str) -> dict:
     p = _own_proposal(db, user_id, proposal_id)
     existing = db.scalars(select(PaymentOrder).where(PaymentOrder.proposal_id == p.id)).first()
-    if existing and p.state == S.PAYPAL_ORDER_CREATED.value and existing.status == "CREATED":
-        revalidate_for_execution(db, p)
-        return _order_view(existing)  # idempotent
-    a = revalidate_for_execution(db, p)
     if existing:
-        raise ServiceError(409, "order_exists", "A payment order already exists for this proposal.")
+        return _reuse_existing_order(db, p, user_id, existing)
+    a = revalidate_for_execution(db, p)
     amount, cur = charge_amount(p.amount, p.currency)  # authoritative amount from DB, never from the browser
     client = paypal.get_client()
     try:
+        # PayPal-Request-Id makes this idempotent at PayPal: a retry (or a concurrent twin) for the same proposal returns the SAME order id.
         order = client.create_order(reference_id=p.id, amount=amount, currency=cur, description=p.product_name,
                                     request_id=f"trustloop-order-{p.id}")
     except paypal.PayPalError as exc:
@@ -90,18 +101,60 @@ def create_order(db: Session, user_id: str, proposal_id: str) -> dict:
         db.commit()
         detail = f" ({', '.join(exc.issues)})" if exc.issues else (f" (HTTP {exc.status})" if exc.status else "")
         raise ServiceError(502, "paypal_error", f"PayPal rejected the order request{detail}.", {"issues": exc.issues}) from exc
-    po = PaymentOrder(proposal_id=p.id, user_id=user_id, paypal_order_id=order["id"], charge_amount=amount, charge_currency=cur)
+    paypal_order_id = order["id"]
+    po = PaymentOrder(proposal_id=p.id, user_id=user_id, paypal_order_id=paypal_order_id, charge_amount=amount, charge_currency=cur)
+    # Persist the order row FIRST and on its own, so a unique-constraint race (concurrent twin request, or a retry after an
+    # interrupted attempt) surfaces here, where it is handled, and not later inside the state transition's flush.
     db.add(po)
-    a.consumed_at = utcnow()
-    sm.transition(db, p, S.PAYPAL_ORDER_CREATED, actor="payments", reason="PayPal order created")
-    audit.record(db, action="payment.order_created", actor="payments", user_id=user_id, proposal_id=p.id,
-                 details={"paypal_order_id": order["id"], "charge_amount": str(amount), "charge_currency": cur})
     try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()  # the session is unusable after a failed flush: discard it and start from fresh database state
+        return _resolve_order_race(db, user_id, proposal_id, paypal_order_id)
+    except SQLAlchemyError as exc:  # any other database failure on the insert (connection loss, data error, ...)
+        raise _order_persist_failed(db, proposal_id, exc) from exc
+    try:
+        a.consumed_at = utcnow()
+        sm.transition(db, p, S.PAYPAL_ORDER_CREATED, actor="payments", reason="PayPal order created")
+        audit.record(db, action="payment.order_created", actor="payments", user_id=user_id, proposal_id=p.id,
+                     details={"paypal_order_id": paypal_order_id, "charge_amount": str(amount), "charge_currency": cur})
         db.commit()
     except IntegrityError:
         db.rollback()
-        po = db.scalars(select(PaymentOrder).where(PaymentOrder.proposal_id == p.id)).one()
+        return _resolve_order_race(db, user_id, proposal_id, paypal_order_id)
+    except SQLAlchemyError as exc:
+        raise _order_persist_failed(db, proposal_id, exc) from exc
     return _order_view(po)
+
+
+def _order_persist_failed(db: Session, proposal_id: str, exc: SQLAlchemyError) -> ServiceError:
+    """Shared by every database failure while saving a new order (other than the unique-constraint race, which is resolved instead).
+
+    Nothing was committed: roll the session back, then report a retryable 503. The PayPal order may already exist, but retrying is
+    safe because PayPal returns the same order for the same PayPal-Request-Id and it is linked to the proposal on the retry."""
+    db.rollback()
+    log.warning("create_order persistence failed for proposal %s (%s); a retry is safe", proposal_id, type(exc).__name__)
+    return ServiceError(503, "order_persist_failed", "The payment order could not be saved. Please retry; no duplicate order will be created.")
+
+
+def _resolve_order_race(db: Session, user_id: str, proposal_id: str, paypal_order_id: str) -> dict:
+    """After a rolled-back unique violation: reload everything from the database and decide safely."""
+    p = _own_proposal(db, user_id, proposal_id)
+    existing = db.scalars(select(PaymentOrder).where(PaymentOrder.proposal_id == p.id)).first()
+    if existing is not None:
+        if existing.paypal_order_id != paypal_order_id:
+            # PayPal gave this request a different order than the one we stored (e.g. its idempotency window lapsed). The stored one is
+            # authoritative; the extra PayPal order was never approved by anyone and is only flagged for reconciliation.
+            audit.record(db, action="payment.orphan_order_detected", actor="payments", user_id=user_id, proposal_id=p.id,
+                         details={"stored_order_id": existing.paypal_order_id, "orphan_order_id": paypal_order_id})
+            db.commit()
+        return _reuse_existing_order(db, p, user_id, existing)
+    # No order for this proposal, yet the PayPal order id is already taken: it belongs to some other proposal. Never link it.
+    log.error("PayPal order id collision for proposal %s", proposal_id)
+    audit.record(db, action="payment.order_conflict", actor="payments", user_id=user_id, proposal_id=p.id,
+                 details={"paypal_order_id": paypal_order_id, "note": "order id already linked to a different proposal; not linked"})
+    db.commit()
+    raise ServiceError(409, "order_conflict", "PayPal returned an order that is already linked to another purchase; nothing was linked.")
 
 
 def _order_view(po: PaymentOrder) -> dict:

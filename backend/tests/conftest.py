@@ -2,8 +2,13 @@ import os
 import tempfile
 
 _tmp = tempfile.mkdtemp(prefix="trustloop-test-")
-os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/test.db"
-os.environ["JWT_SECRET"] = "test-secret-test-secret-1234"
+# SQLite by default. Set TEST_DATABASE_URL to run the same suite against PostgreSQL. The fixtures DROP ALL TABLES, so refuse
+# any URL that does not look like a throw-away test database.
+_pg = os.environ.get("TEST_DATABASE_URL", "")
+if _pg and "test" not in (__import__("sqlalchemy").engine.make_url(_pg).database or "").lower():
+    raise RuntimeError("TEST_DATABASE_URL must point at a database whose name contains 'test' (the test suite drops all tables).")
+os.environ["DATABASE_URL"] = _pg or f"sqlite:///{_tmp}/test.db"
+os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret-1234567890"
 os.environ["RATE_LIMIT_ENABLED"] = "false"
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["PRODUCT_PROVIDERS"] = "curated"   # tests never call external providers unless they inject a mock

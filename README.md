@@ -12,7 +12,7 @@ A governance and authorization layer between autonomous AI shopping agents and P
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![PayPal](https://img.shields.io/badge/PayPal-Orders%20v2%20(Sandbox)-00457C?logo=paypal&logoColor=white)
 ![Gemini](https://img.shields.io/badge/Gemini-structured%20output%20only-4285F4?logo=googlegemini&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-167%20backend%20%C2%B7%2041%20frontend-brightgreen)
+![Tests](https://img.shields.io/badge/tests-257%20backend%20%C2%B7%2046%20frontend-brightgreen)
 
 </div>
 
@@ -101,9 +101,15 @@ Use a Sandbox **buyer** account to approve checkout. No real money moves.
 ## Tests
 
 ```powershell
-cd backend;  pytest -q          # 167 tests: engine, 10 scenarios, security, catalog/search, providers, budget, Gemini resilience
-cd frontend; npm test           # 41 component/util tests
+cd backend;  pytest -q          # 257 tests: engine, scenarios, security, auth/logout, payment races, catalog/search, providers, budget, Gemini resilience
+cd frontend; npm test           # 46 component/util tests
 cd frontend; npm run typecheck; npm run build
+```
+
+Run the backend suite against PostgreSQL (the fixtures drop all tables, so use a throw-away database whose name contains `test`):
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://user:pass@localhost:5432/trustloop_test"; cd backend; pytest -q
 ```
 
 External services are mocked **only inside tests** (or served by local fake servers).
@@ -158,7 +164,7 @@ Your policy's `max_budget` is a **total** across purchases. Anything *approved b
 cd backend
 git pull   # or copy the new files
 pip install -r requirements.txt
-alembic upgrade head      # applies migration 0002 (brand/model/type/availability/image columns)
+alembic upgrade head      # applies 0002 (product columns) and 0003 (users.token_version, server-side logout); see docs/migrations.md
 # SQLite created before this update (via create_all, no alembic table): delete backend\trustloop.db and restart instead.
 ```
 

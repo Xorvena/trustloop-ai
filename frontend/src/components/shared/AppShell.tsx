@@ -3,7 +3,7 @@ import { BarChart3, Bot, ClipboardCheck, LayoutDashboard, LogOut, Menu, ScrollTe
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
-import { api, auth } from "@/lib/api";
+import { api, auth, logout } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { User } from "@/types";
 import { ThemeToggle } from "./ThemeToggle";
@@ -58,7 +58,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <div className="flex items-center gap-3">
               <div className="text-right"><p className="text-sm font-medium text-slate-100">{user.name}</p><p className="text-xs text-slate-500">{user.email}</p></div>
               <ThemeToggle />
-              <button aria-label="Sign out" className="rounded-lg p-2 text-slate-400 hover:bg-navy-800" onClick={() => { auth.clear(); router.replace("/login"); }}><LogOut className="h-4 w-4" /></button>
+              <button aria-label="Sign out" className="rounded-lg p-2 text-slate-400 hover:bg-navy-800" onClick={async () => { await logout(); router.replace("/login"); }}><LogOut className="h-4 w-4" /></button>
             </div>
           </header>
           <main className="p-4 lg:p-8">{children}</main>

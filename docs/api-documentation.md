@@ -1,10 +1,10 @@
 # API
 
-Interactive OpenAPI docs: `http://localhost:8000/docs`. All routes except `/api/auth/*`, `/api/health` and `/api/payments/webhook` require `Authorization: Bearer <jwt>`.
+Interactive OpenAPI docs: `http://localhost:8000/docs`. Only `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/health` and `POST /api/payments/webhook` (authenticated by PayPal signature) are public; every other route requires `Authorization: Bearer <jwt>`. A test enumerates the OpenAPI schema and fails if any other route answers without a token.
 
 | Area | Endpoints |
 |---|---|
-| Auth | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` |
+| Auth | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout` (revokes **all** of the user's tokens server-side via `users.token_version`; the old token then gets `401`) |
 | Agents | `POST/GET /api/agents`, `GET/PATCH /api/agents/{id}`, `GET /api/agents/{id}/trust` |
 | Policies | `POST /api/policies/parse` (draft only), `POST/GET /api/policies`, `GET/PATCH /api/policies/{id}`, `GET /api/merchants` |
 | Products | `GET /api/products[?category&product_type&brand]`, `GET /api/products/categories`, `POST /api/products/search` |
@@ -17,7 +17,7 @@ Interactive OpenAPI docs: `http://localhost:8000/docs`. All routes except `/api/
 | Merchants | `GET /api/merchants`, `POST /api/merchants {name}` (user-initiated allowlist add, audited, idempotent) |
 | Demo/meta | `POST /api/demo/seed`, `POST /api/demo/agents` (add missing demo agents), `GET /api/health`, `GET /api/health/gemini` (auth; checks the configured model exists for your key, no generation), `GET /api/health/gemini/probe[?models=a,b]` (auth, 3/min; tiny plain + structured request per model with latency and classified errors) |
 
-Errors: `{ "error": "<code>", "detail": "<message>" }`. Notable codes: `approval_expired` (409), `approval_invalidated` (409), `revalidation_failed` (409, with `failures`), `approval_already_decided` (409), `paypal_not_configured` (503), `verification_failed` (502), `capture_failed` (402/502).
+Errors: `{ "error": "<code>", "detail": "<message>" }`. Notable codes: `approval_expired` (409), `approval_invalidated` (409), `revalidation_failed` (409, with `failures`), `approval_already_decided` (409), `paypal_not_configured` (503), `verification_failed` (502), `capture_failed` (402/502), `order_exists` (409), `order_conflict` (409: a PayPal order id that is already linked to a different purchase is never linked), `order_persist_failed` (503: nothing was saved; retrying `create-order` is safe and returns the same PayPal order).
 
 Notes: `/api/proposals` takes only `agent_id` (public code), `product_id`, optional text; amount/merchant come from the catalog. `/api/proposals/{id}/amend` and `/api/evaluations` are additions beyond the original list (needed for scenario 8 and what-if evaluation).
 
@@ -36,3 +36,8 @@ Search response additions: `provider_status[]` (`{provider, ok, count, new_produ
 Search/parse responses also include `summary_used_fallback_model`, `intent_used_fallback_model` / `used_fallback_model`: true when `GEMINI_FALLBACK_MODEL` answered (the `*_model` field always names the model that actually answered). New Gemini fallback reason: `recently_unavailable` (call skipped by the circuit breaker).
 
 `POST /api/products/search` also returns `gemini_status` (`primary_model`, `fallback_model`, `primary_cooling_down_seconds`, `primary_last_failure{code,message,seconds_ago}`) when Gemini is configured. `GET /api/payments/config` includes `disable_funding`. `GET /api/analytics/spending` daily rows include `closed` (rejected/expired/cancelled/failed).
+
+## Authentication details
+- Tokens are HS256 JWTs with claims `sub` (user id), `exp` and `tv` (token version). A token is accepted only if `exp` and `sub` are present and `tv` equals the user's current `token_version`. Tokens issued before migration 0003 have no `tv` and count as version 0, so deploying the migration signs nobody out.
+- `POST /api/auth/logout` increments `token_version` atomically (so every session on every device is revoked) and writes a `user.logout` audit event.
+- Failed logins write an `auth.login_failed` audit event containing only `{reason, email_ref}`; `email_ref` is a keyed (HMAC) 16-hex reference, never the e-mail or password. The event is attached to the account only if it exists, so owners can see attempts against their own account in `GET /api/audit-logs`. Unknown-email and wrong-password logins return the identical `401` body and perform the same bcrypt work.
