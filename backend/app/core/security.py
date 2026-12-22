@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import time
 from collections import defaultdict, deque
 
@@ -29,22 +31,42 @@ def _secret() -> str:
     return s.jwt_secret
 
 
-def create_token(user_id: str) -> str:
+# Verified against when the e-mail is unknown so that unknown-user and wrong-password logins cost the same bcrypt work. It is a
+# PRECOMPUTED, valid bcrypt hash of a throw-away string (not any user's password), so even the first unknown-e-mail login after process
+# start performs exactly one verification and no hash generation. Its work factor (12) must match hash_password(); a test enforces that.
+_DUMMY_HASH = "$2b$12$U66gNtQoctTA1XoxZGMlZOGx1J0aRxUj7Ck2EI6x3JAchm3vvIwri"
+
+
+def dummy_verify(pw: str) -> None:
+    verify_password(pw, _DUMMY_HASH)
+
+
+def email_ref(email: str) -> str:
+    """Keyed, truncated reference for correlating failed logins in the audit log without storing the e-mail address."""
+    return hmac.new(_secret().encode(), email.strip().lower().encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def create_token(user: "User") -> str:
     s = get_settings()
     exp = int(time.time()) + s.jwt_expire_minutes * 60
-    return jwt.encode({"sub": user_id, "exp": exp}, _secret(), algorithm="HS256")
+    return jwt.encode({"sub": user.id, "exp": exp, "tv": user.token_version or 0}, _secret(), algorithm="HS256")
 
 
 def current_user(cred: HTTPAuthorizationCredentials | None = Depends(_bearer), db: Session = Depends(get_db)) -> User:
     if not cred:
         raise HTTPException(401, "Not authenticated.")
     try:
-        sub = jwt.decode(cred.credentials, _secret(), algorithms=["HS256"])["sub"]
+        claims = jwt.decode(cred.credentials, _secret(), algorithms=["HS256"], options={"require": ["exp", "sub"]})
     except jwt.PyJWTError:
         raise HTTPException(401, "Invalid or expired token.")
-    user = db.get(User, sub)
+    sub = claims.get("sub")
+    user = db.get(User, sub) if isinstance(sub, str) else None
     if not user:
         raise HTTPException(401, "Unknown user.")
+    # Tokens issued before token_version existed carry no `tv` claim and count as version 0.
+    tv = claims.get("tv", 0)
+    if not isinstance(tv, int) or isinstance(tv, bool) or tv != (user.token_version or 0):
+        raise HTTPException(401, "Token has been revoked. Please sign in again.")
     return user
 
 

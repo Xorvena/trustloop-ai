@@ -32,3 +32,14 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   }
   return data as T;
 }
+
+/** Revokes the session on the server (token_version) and always clears the local token, even if the server is unreachable. */
+export async function logout(): Promise<void> {
+  try {
+    await api<{ status: string }>("/api/auth/logout", { method: "POST" });
+  } catch {
+    // Server unreachable or token already invalid: the local session is cleared below either way.
+  } finally {
+    auth.clear();
+  }
+}

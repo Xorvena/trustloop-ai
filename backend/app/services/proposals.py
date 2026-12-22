@@ -1,4 +1,5 @@
 """Purchase proposal lifecycle: create -> risk -> deterministic evaluation -> state/approval routing."""
+import logging
 from datetime import timedelta
 from decimal import Decimal
 
@@ -16,6 +17,8 @@ from app.policies import engine
 from app.risk import engine as risk
 from app.services import state_machine as sm
 from app.services import trust
+
+log = logging.getLogger("trustloop.proposals")
 
 COMMITTED = (S.AUTHORIZED.value, S.PAYPAL_ORDER_CREATED.value, S.CAPTURED.value)
 IN_FLIGHT = (S.PENDING_APPROVAL.value, S.AUTHORIZED.value, S.PAYPAL_ORDER_CREATED.value, S.CAPTURED.value)
@@ -92,7 +95,9 @@ def _risk(db: Session, p: PurchaseProposal, policy: Policy | None, ctx: engine.C
             out = gemini.generate_structured(AI_RISK_SYSTEM, f"Amount {p.amount} {p.currency}, merchant {p.merchant}, category {p.category}.\n"
                                              f"<untrusted>\n{chr(10).join(texts)}\n</untrusted>", AIRisk)
             ai_signals = [s.model_dump() for s in out.signals]
-        except (gemini.GeminiUnavailable, gemini.GeminiBadOutput):
+        except Exception as exc:  # Gemini is optional and advisory: whatever goes wrong, the proposal flow continues without it
+            if not isinstance(exc, (gemini.GeminiUnavailable, gemini.GeminiBadOutput)):
+                log.warning("Unexpected error from Gemini risk review (%s); continuing without AI signals", type(exc).__name__)
             ai_signals = None
     return risk.assess(inp, ai_signals)
 

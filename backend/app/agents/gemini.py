@@ -13,7 +13,7 @@ import re
 import time
 from typing import TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from app.core.config import get_settings
 
@@ -142,7 +142,12 @@ def generate_structured(system: str, user: str, schema: type[T], purpose: str = 
     if len(models) > 1 and _model_down.get(s.gemini_model, 0) > time.time():
         models = models[1:]                      # the primary failed recently: go straight to the fallback (keeps searches fast)
     last: tuple[str, str] = ("unavailable", "Gemini is unavailable.")
-    client = _client()  # keep a reference for the duration of the call (see _client docstring)
+    try:
+        client = _client()  # keep a reference for the duration of the call (see _client docstring)
+    except Exception as exc:  # SDK missing/broken, invalid client options, ...: never let it escape as a raw exception
+        code, msg = classify(exc)
+        log.warning("Gemini client could not be created purpose=%s code=%s type=%s detail=%s", purpose, code, type(exc).__name__, redact(str(exc))[:300])
+        raise GeminiUnavailable(msg, code) from None
     for model, attempts, is_fallback in models:
         thinking = True
         i = 0
@@ -168,8 +173,9 @@ def generate_structured(system: str, user: str, schema: type[T], purpose: str = 
                     continue
                 break                                              # quota, wrong model name, other: try the next model
             try:
-                out = schema.model_validate_json(resp.text or "")
-            except (ValidationError, ValueError) as exc:
+                raw_text = resp.text  # a malformed/empty/blocked response may be None, lack `.text`, or raise when read
+                out = schema.model_validate_json(raw_text if isinstance(raw_text, (str, bytes)) else "")
+            except Exception as exc:  # ValidationError/ValueError, AttributeError (resp is None), SDK errors on .text, ...
                 log.warning("Gemini output failed validation purpose=%s model=%s detail=%s", purpose, model, redact(str(exc))[:300])
                 last = ("bad_output", "Gemini returned output that did not match the expected schema.")
                 break

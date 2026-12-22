@@ -2,6 +2,28 @@
 
 _Built in a sandbox with no Gemini key, PayPal credentials, PostgreSQL, browser, or internet access to Google/PayPal/DummyJSON. Nothing was pushed._
 
+## Phase 1: reliability and verification (this patch)
+
+Base: `3e1d733`. Classification: **C** = complete and tested, **U** = implemented, externally unverified, **P** = partial, **N** = not implemented.
+
+| Item | Class | Notes |
+|---|---|---|
+| Every API route requires a token except register, login, health, webhook | C | OpenAPI-driven sweep test fails if a new route is left open |
+| Invalid/expired/forged/odd JWTs return 401 (never 500) | C | missing `sub` used to raise a `KeyError` (500); `exp` and `sub` are now required |
+| Server-side logout (`users.token_version`, migration 0003) | C | revokes all of a user's tokens; pre-0003 tokens still work until logout |
+| Failed-login audit events, no credentials stored | C | HMAC `email_ref` only |
+| Equal bcrypt work for unknown e-mail vs wrong password, including the first request after startup | C | precomputed valid dummy hash (cost 12, same as real hashes); tested by counting bcrypt calls in-process and in a fresh interpreter, not by wall-clock timing |
+| Ownership/isolation across agents, policies, proposals, evaluations, payments | C | existing isolation test kept; new test covers more routes |
+| `create_order` duplicate-key bug (`payment_orders_paypal_order_id_key`) | C (mock PayPal) / U (real PayPal) | reproduced on the old code (HTTP 500); fixed; any other database error on the initial insert is rolled back and returned as a retryable 503 `order_persist_failed`; real PayPal request-id behaviour not exercised here |
+| Gemini: unexpected SDK exceptions and malformed responses contained | C (mocked client) / U (live) | client-construction failures and unreadable responses used to escape as raw exceptions |
+| Gemini signals feed the numeric risk score that governance thresholds read | **P: open finding** | see below; behaviour deliberately **unchanged** in this patch |
+| Frontend: logout calls the server | C | component/unit tests; not viewed in a real browser |
+| PostgreSQL | C for migrations + full backend suite on PostgreSQL 16.2 (embedded); U for Supabase | see Tests |
+| Responsive layout, theme persistence, charts, product images | U | build, typecheck and component tests pass; **no real-browser check was possible for this phase** |
+
+### Open finding (not changed in Phase 1): Gemini and the risk score
+`proposals._risk` adds up to +15 points of Gemini "advisory" signals to the deterministic score, and the policy engine reads that combined number for `risk_review` (60) and `risk_block` (90). Measured with the real engine: a deterministic score of 75 gives `REVIEW` (human approval); two Gemini "high" signals make it 90 and the decision becomes `BLOCKED`. Gemini is also re-queried when an approval or payment is revalidated, so the same proposal can be scored differently at different steps. A separate, approval-gated change is proposed in the Phase 1 report.
+
 ## Completed modules
 | Module | Status |
 |---|---|
@@ -25,8 +47,10 @@ _Built in a sandbox with no Gemini key, PayPal credentials, PostgreSQL, browser,
 6. **Provider returned "1 product" for a chair search but only the built-in chair was shown:** the provider's chair has the generic type "furniture". Search now includes same-category products whose name contains the word you used. Also "1 product(s)" pluralisation, and Transactions now has separate Status and Payment columns (AUTHORIZED is a status, not a payment).
 
 ## Tests actually executed
-- Backend `pytest`: **167 passed, 0 failed** (previous round: 151; originally 48, all still passing).
-- Frontend `vitest`: **41 passed**; `tsc --noEmit` clean; `next build` succeeded.
+- Backend `pytest`: **257 passed, 0 failed** on SQLite, and **257 passed** against PostgreSQL 16.2 via `TEST_DATABASE_URL` (167 existing tests untouched + 90 new). Gemini and PayPal are mocked/fake in all of them.
+- Frontend `vitest`: **46 passed** (43 existing + 3 new; the earlier "41" in these docs was stale); `tsc --noEmit` clean; `next build` succeeded.
+- Alembic on PostgreSQL 16.2: `upgrade head`, `downgrade 0002`, `upgrade head`, `alembic check` (no drift); a pre-0003 user row reads `token_version = 0`.
+- **Not executed:** real Gemini calls, real PayPal sandbox, Supabase, a real browser.
 - Real-browser (headless Chromium) checks of the real app: image clipping, the approve-without-paying -> BLOCKED -> cancel -> unblocked flow, chart hover cursor, PayPal container transparency (with a stub iframe: the real PayPal SDK can't load here), transactions table.
 - Live uvicorn runs: provider reachable (local stand-in) returned provider products with image URLs, INR prices and `merchant_approved`; provider unreachable returned a clear `network_error` status.
 
