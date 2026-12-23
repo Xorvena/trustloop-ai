@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -7,6 +7,7 @@ from app.agents.catalog import CATEGORIES, TYPE_ATTRIBUTES
 from app.providers.dummyjson import PROVIDER_TYPE_TO_CATEGORY
 from app.api.serializers import proposal_out
 from app.core.security import current_user, rate_limit
+from app.notifications import mailer 
 from app.database.session import get_db
 from app.models import ApprovedMerchant, Product, PurchaseProposal, User
 from app.schemas.schemas import (EvaluationCreate, ProductOut, ProductSearchIn, ProposalAmend, ProposalCreate, ProposalOut)
@@ -74,11 +75,12 @@ def _own(db: Session, user: User, pid: str) -> PurchaseProposal:
 
 
 @router.post("/proposals", response_model=ProposalOut, status_code=201, dependencies=[Depends(rate_limit("proposal", 30))])
-def create_proposal(body: ProposalCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def create_proposal(body: ProposalCreate, background: BackgroundTasks, user: User = Depends(current_user), db: Session = Depends(get_db)):
     # Amount/merchant are NOT accepted from the client: they are read from the catalog row.
-    return proposal_out(svc.create_proposal(db, user_id=user.id, agent_code=body.agent_id, product_id=body.product_id,
-                                            request_text=body.request_text, rationale=body.rationale))
-
+    p = svc.create_proposal(db, user_id=user.id, agent_code=body.agent_id, product_id=body.product_id,
+                            request_text=body.request_text, rationale=body.rationale)
+    mailer.queue_approval_email(background, db, p)  # only sends if the proposal is PENDING_APPROVAL
+    return proposal_out(p)
 
 @router.get("/proposals", response_model=list[ProposalOut])
 def list_proposals(state: str | None = None, limit: int = 100, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -94,13 +96,14 @@ def get_proposal(pid: str, user: User = Depends(current_user), db: Session = Dep
 
 
 @router.post("/proposals/{pid}/amend", response_model=ProposalOut)
-def amend_proposal(pid: str, body: ProposalAmend, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def amend_proposal(pid: str, body: ProposalAmend, background: BackgroundTasks, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """Changes transaction details after approval was requested; previous approval becomes INVALIDATED."""
-    return proposal_out(svc.amend(db, _own(db, user, pid), user_id=user.id, amount=body.amount, merchant=body.merchant))
-
-
+    p = svc.amend(db, _own(db, user, pid), user_id=user.id, amount=body.amount, merchant=body.merchant)
+    mailer.queue_approval_email(background, db, p, amended=True)  # a fresh human approval is required again
+    return proposal_out(p)
+ 
 @router.post("/proposals/{pid}/cancel", response_model=ProposalOut)
-def cancel_proposal(pid: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def cancel_proposal(pid: str, background: BackgroundTasks, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """Cancel an UNPAID proposal (pending approval, authorized, or order created). Frees its budget; captured payments cannot be cancelled."""
     return proposal_out(svc.cancel(db, _own(db, user, pid), user_id=user.id))
 

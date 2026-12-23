@@ -26,10 +26,11 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [open, setOpen] = useState(false);
 
-  useEffect(() => {
-    if (!auth.get()) { router.replace("/login"); return; }
-    api<User>("/api/auth/me").then(setUser).catch(() => router.replace("/login"));
-  }, [router]);
+   useEffect(() => {
+    const toLogin = () => router.replace(`/login?next=${encodeURIComponent(window.location.pathname)}`);
+    if (!auth.get()) { toLogin(); return; }
+    api<User>("/api/auth/me").then(setUser).catch(toLogin);
+  }, [router]); 
 
   useEffect(() => setOpen(false), [path]);
   if (!user) return <div className="grid min-h-screen place-items-center text-slate-500">Loading…</div>;

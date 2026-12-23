@@ -7,6 +7,12 @@ import { Button, Card, ErrorState, Input } from "@/components/shared/ui";
 import { api, ApiError, auth } from "@/lib/api";
 import type { User } from "@/types";
 
+// Only same-site paths like "/approvals" are allowed; anything else falls back to the dashboard.
+function safeNext(): string {
+  const n = new URLSearchParams(window.location.search).get("next");
+  return n && /^\/(?!\/)[\w\-/]*$/.test(n) ? n : "/dashboard";
+} 
+
 export default function Login() {
   const router = useRouter();
   const [mode, setMode] = useState<"login" | "register">("login");
@@ -20,7 +26,7 @@ export default function Login() {
     try {
       const r = await api<{ access_token: string; user: User }>(`/api/auth/${mode}`, { method: "POST", body: mode === "login" ? { email: f.email, password: f.password } : f });
       auth.set(r.access_token);
-      router.replace("/dashboard");
+      router.replace(safeNext());  
     } catch (x) { setErr(x instanceof ApiError ? x.message : "Something went wrong"); }
     finally { setBusy(false); }
   }
