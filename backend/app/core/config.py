@@ -47,7 +47,15 @@ class Settings(BaseSettings):
     provider_usd_to_inr: Decimal = Decimal("83.00")  # DEMO FX rate; keep equal to INR_PER_UNIT_PAYPAL_CURRENCY so PayPal USD == provider USD
     provider_max_results: int = 24
 
-    rate_limit_enabled: bool = True
+     # Email notifications (SMTP). Empty username/password = notifications disabled.
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 465  # 465 = implicit TLS; 587 = STARTTLS
+    smtp_username: str = ""
+    smtp_password: str = ""  # for Gmail: an App Password, never your normal password
+    smtp_from_email: str = ""
+    frontend_url: str = "http://localhost:3000"  # base of the approval link in emails
+
+    rate_limit_enabled: bool = True 
     approval_ttl_minutes: int = 30
 
     @field_validator("database_url")
