@@ -1,7 +1,8 @@
-"""Risk intelligence: deterministic signals + optional advisory Gemini signals.
+"""Risk intelligence: a DETERMINISTIC score, plus optional advisory Gemini remarks shown beside it.
 
-Backend rules decide the action (policy engine consumes only the numeric score + thresholds).
-AI signals are capped so they can nudge a score but never single-handedly decide an outcome.
+`RiskResult.score` is computed from the deterministic signals ONLY. It is the sole risk number the policy engine reads, so Gemini
+output (present, absent, different on every call) can never change a threshold comparison, a decision, an approval requirement or
+a block. Gemini remarks are returned in `ai_signals` for the human to read; their `points` are always 0.
 This is a risk heuristic, NOT guaranteed fraud detection.
 """
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ WEIGHTS = {
     "large_purchase": 15, "repeated_attempts": 20, "duplicate_purchase": 25, "unapproved_merchant": 20,
     "high_frequency": 20, "out_of_scope": 30, "inactive_agent": 30, "prompt_injection": 40,
 }
-AI_CAP = 15  # max points Gemini-derived signals can add in total
+MAX_AI_REMARKS = 3  # how many advisory remarks are kept for display
 
 
 @dataclass
@@ -70,14 +71,14 @@ def assess(inp: RiskInputs, ai_signals: list[dict] | None = None) -> RiskResult:
     if hits:
         add("prompt_injection", f"Untrusted text matched injection patterns: {', '.join(hits)}. Content was ignored as instructions.")
 
+    # Advisory remarks: sanitised for display only. They never contribute points to the score.
     clean_ai: list[dict] = []
-    for s in (ai_signals or [])[:5]:
-        if isinstance(s, dict) and s.get("signal"):
-            sev = s.get("severity") if s.get("severity") in ("low", "medium", "high") else "low"
+    for s_ in (ai_signals or [])[:5]:
+        if isinstance(s_, dict) and s_.get("signal"):
+            sev = s_.get("severity") if s_.get("severity") in ("low", "medium", "high") else "low"
             if sev == "low":
                 continue  # low-severity AI remarks are noise (often just praise of benign context): neither shown nor scored
-            clean_ai.append({"code": str(s["signal"])[:60], "severity": sev, "detail": str(s.get("explanation", ""))[:300],
-                             "points": {"low": 2, "medium": 5, "high": 8}[sev], "source": "gemini_advisory"})
-    ai_points = min(AI_CAP, sum(s["points"] for s in clean_ai))
-    score = min(100, sum(s["points"] for s in sig) + ai_points)
-    return RiskResult(score=score, level=level_for(score), signals=sig, ai_signals=clean_ai, ai_used=bool(ai_signals is not None))
+            clean_ai.append({"code": str(s_["signal"])[:60], "severity": sev, "detail": str(s_.get("explanation", ""))[:300],
+                             "points": 0, "source": "gemini_advisory"})
+    score = min(100, sum(x["points"] for x in sig))
+    return RiskResult(score=score, level=level_for(score), signals=sig, ai_signals=clean_ai[:MAX_AI_REMARKS], ai_used=bool(ai_signals is not None))

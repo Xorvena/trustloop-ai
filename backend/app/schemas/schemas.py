@@ -1,12 +1,34 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 
 class ORM(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+
+Money = Decimal  # all money is Decimal with at most 2 decimal places and 14 digits (see Field(...) below)
+
+
+def norm_merchants(names: list[str] | None) -> list[str] | None:
+    """Collapse whitespace, drop empties and case-insensitive duplicates (first spelling wins)."""
+    if names is None:
+        return None
+    seen, out = set(), []
+    for n in names:
+        n = " ".join(str(n).split())[:160]
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            out.append(n)
+    return out
+
+
+def check_merchant_lists(allowed: list[str] | None, blocked: list[str] | None) -> None:
+    clash = {m.lower() for m in (allowed or [])} & {m.lower() for m in (blocked or [])}
+    if clash:
+        raise ValueError("a merchant cannot be both approved and blocked: " + ", ".join(sorted(clash)))
 
 
 class RegisterIn(BaseModel):
@@ -39,6 +61,14 @@ class AgentCreate(BaseModel):
     max_transaction: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     allowed_categories: list[str] = Field(default_factory=list, max_length=20)
+    daily_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)    # rolling 24 h, this agent only
+    weekly_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)   # rolling 7 days, this agent only
+
+    @model_validator(mode="after")
+    def _limits(self):
+        if self.daily_limit is not None and self.weekly_limit is not None and self.daily_limit > self.weekly_limit:
+            raise ValueError("daily_limit cannot exceed weekly_limit")
+        return self
 
 
 class AgentPatch(BaseModel):
@@ -47,6 +77,8 @@ class AgentPatch(BaseModel):
     max_transaction: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
     allowed_categories: list[str] | None = Field(default=None, max_length=20)
     status: Literal["active", "inactive", "revoked"] | None = None
+    daily_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)    # send null to remove the limit
+    weekly_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
 
 
 class AgentOut(BaseModel):
@@ -58,6 +90,8 @@ class AgentOut(BaseModel):
     max_transaction: Decimal
     currency: str
     allowed_categories: list[str]
+    daily_limit: Decimal | None = None
+    weekly_limit: Decimal | None = None
     trust_score: int | None = None
     created_at: datetime
 
@@ -77,6 +111,10 @@ class PolicyCreate(BaseModel):
     frequency_limit: int = Field(default=5, ge=1, le=1000)
     frequency_window_minutes: int = Field(default=60, ge=1, le=1440)
     approved_merchants: list[str] | None = Field(default=None, max_length=50)
+    blocked_merchants: list[str] | None = Field(default=None, max_length=50)
+    daily_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)    # rolling 24 h, all agents
+    weekly_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)   # rolling 7 days, all agents
+    expires_at: AwareDatetime | None = None   # must carry a timezone; after it the policy fails closed (no spending)
 
     @model_validator(mode="after")
     def _check(self):
@@ -84,6 +122,17 @@ class PolicyCreate(BaseModel):
             raise ValueError("approval_threshold cannot exceed max_budget")
         if self.risk_review_threshold > self.risk_block_threshold:
             raise ValueError("risk_review_threshold cannot exceed risk_block_threshold")
+        if self.daily_limit is not None and self.daily_limit > self.max_budget:
+            raise ValueError("daily_limit cannot exceed max_budget")
+        if self.weekly_limit is not None and self.weekly_limit > self.max_budget:
+            raise ValueError("weekly_limit cannot exceed max_budget")
+        if self.daily_limit is not None and self.weekly_limit is not None and self.daily_limit > self.weekly_limit:
+            raise ValueError("daily_limit cannot exceed weekly_limit")
+        if self.expires_at is not None and self.expires_at <= datetime.now(timezone.utc):
+            raise ValueError("expires_at must be in the future")
+        self.approved_merchants = norm_merchants(self.approved_merchants)
+        self.blocked_merchants = norm_merchants(self.blocked_merchants)
+        check_merchant_lists(self.approved_merchants, self.blocked_merchants)
         return self
 
     @field_validator("currency")
@@ -102,6 +151,15 @@ class PolicyPatch(BaseModel):
     approval_ttl_minutes: int | None = Field(default=None, ge=1, le=1440)
     is_active: bool | None = None
     approved_merchants: list[str] | None = Field(default=None, max_length=50)
+    blocked_merchants: list[str] | None = Field(default=None, max_length=50)
+    daily_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)    # send null to remove
+    weekly_limit: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
+    expires_at: AwareDatetime | None = None                                                   # send null to remove
+
+    @field_validator("approved_merchants", "blocked_merchants")
+    @classmethod
+    def _names(cls, v):
+        return norm_merchants(v)
 
 
 class PolicyParseIn(BaseModel):
@@ -127,6 +185,11 @@ class PolicyOut(ORM):
     created_at: datetime
     updated_at: datetime
     approved_merchants: list[str] = []
+    blocked_merchants: list[str] = []
+    daily_limit: Decimal | None = None
+    weekly_limit: Decimal | None = None
+    expires_at: datetime | None = None
+    lifecycle: str = "active"  # active | inactive | expired (computed server-side)
 
 
 class ProductOut(ORM):
@@ -193,6 +256,7 @@ class ProposalOut(BaseModel):
     request_text: str
     rationale: str
     created_at: datetime
+    governance: dict | None = None  # deterministic explanation + budget view + separate advisory section (single-proposal responses only)
 
 
 class ApprovalOut(BaseModel):
@@ -215,6 +279,7 @@ class ApprovalOut(BaseModel):
     risk: RiskOut | None
     expires_at: datetime
     created_at: datetime
+    governance: dict | None = None
 
 
 class ApprovalDecisionIn(BaseModel):

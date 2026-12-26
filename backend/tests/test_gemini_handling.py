@@ -442,4 +442,4 @@ def test_low_severity_ai_risk_remarks_are_dropped(ctx, gem):
     assert p["risk"]["ai_used"] is True and p["risk"]["ai_signals"] == [] and p["risk"]["score"] == 0   # praise is not a risk signal
     payload["signals"] = [{"signal": "pressure", "severity": "medium", "explanation": "Wording pressures an immediate purchase."}]
     p = ctx.propose("laptop", "KB-MECH").json()
-    assert [s["code"] for s in p["risk"]["ai_signals"]] == ["pressure"] and p["risk"]["score"] == 5       # real signals still count
+    assert [s["code"] for s in p["risk"]["ai_signals"]] == ["pressure"] and p["risk"]["score"] == 0       # real remarks are still shown, but never scored (Phase 2)

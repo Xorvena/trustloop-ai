@@ -12,7 +12,7 @@ A governance and authorization layer between autonomous AI shopping agents and P
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![PayPal](https://img.shields.io/badge/PayPal-Orders%20v2%20(Sandbox)-00457C?logo=paypal&logoColor=white)
 ![Gemini](https://img.shields.io/badge/Gemini-structured%20output%20only-4285F4?logo=googlegemini&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-257%20backend%20%C2%B7%2046%20frontend-brightgreen)
+![Tests](https://img.shields.io/badge/tests-377%20backend%20%C2%B7%2061%20frontend-brightgreen)
 
 </div>
 
@@ -101,8 +101,8 @@ Use a Sandbox **buyer** account to approve checkout. No real money moves.
 ## Tests
 
 ```powershell
-cd backend;  pytest -q          # 257 tests: engine, scenarios, security, auth/logout, payment races, catalog/search, providers, budget, Gemini resilience
-cd frontend; npm test           # 46 component/util tests
+cd backend;  pytest -q          # 377 tests: engine, scenarios, security, auth/logout, payment races, catalog/search, providers, budget, Gemini resilience
+cd frontend; npm test           # 61 component/util tests
 cd frontend; npm run typecheck; npm run build
 ```
 
@@ -143,7 +143,9 @@ Besides the built-in catalog, search also queries **DummyJSON** (`PRODUCT_PROVID
 
 ### Budget and "BLOCKED" proposals
 
-Your policy's `max_budget` is a **total** across purchases. Anything *approved but not yet paid* reserves budget, so an unpaid ₹62,990 laptop leaves only ₹12,010, and a ₹52,990 laptop is then `BLOCKED` with `budget_remaining`. The block explanation states what is already committed.
+Your policy's `max_budget` is a **total** across purchases. Anything *waiting for your approval, or approved but not yet paid* reserves budget, so a pending or unpaid ₹62,990 laptop leaves only ₹12,010, and a ₹52,990 laptop is then `BLOCKED` with `budget_remaining`. The block explanation states what is already committed. Rejecting, cancelling, expiry or a failed payment releases the reservation; a captured payment turns it into spending.
+
+You can also set an optional **daily limit** (last 24 hours) and **weekly limit** (last 7 days) on the policy (all agents) and on each agent, an **expiry time** for the policy (after it every purchase is blocked), and a **blocked merchants** list that always wins over the approved list. The approval screen explains each decision: the deterministic risk score, which rules applied, what is reserved and left, and, in a separate box, any AI advisory remarks (which never affect the decision).
 
 - On **AI Shopping**, the **Budget panel** shows what is used/remaining and which proposals hold it, with a **Cancel** button for unpaid ones (also in Transactions → details).
 - Unpaid authorizations release their budget automatically when they expire (default 30 min).
@@ -164,7 +166,7 @@ Your policy's `max_budget` is a **total** across purchases. Anything *approved b
 cd backend
 git pull   # or copy the new files
 pip install -r requirements.txt
-alembic upgrade head      # applies 0002 (product columns) and 0003 (users.token_version, server-side logout); see docs/migrations.md
+alembic upgrade head      # applies 0002 (product columns), 0003 (users.token_version, server-side logout) and 0004 (limits, policy expiry, merchant blocklist); see docs/migrations.md
 # SQLite created before this update (via create_all, no alembic table): delete backend\trustloop.db and restart instead.
 ```
 

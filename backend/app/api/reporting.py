@@ -6,6 +6,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.serializers import proposal_out
+from app.services import proposals as proposal_svc
 from app.audit import service as audit_svc
 from app.approvals import service as approvals
 from app.core.security import current_user
@@ -53,7 +54,7 @@ def get_transaction(pid: str, user: User = Depends(current_user), db: Session = 
     po = db.scalars(select(PaymentOrder).where(PaymentOrder.proposal_id == p.id)).first()
     aps = db.scalars(select(Approval).where(Approval.proposal_id == p.id).order_by(Approval.created_at)).all()
     logs = db.scalars(select(AuditLog).where(AuditLog.proposal_id == p.id).order_by(AuditLog.timestamp)).all()
-    return {**_tx_row(p, t), "proposal": proposal_out(p).model_dump(mode="json"),
+    return {**_tx_row(p, t), "proposal": proposal_out(p, proposal_svc.governance_snapshot(db, p)).model_dump(mode="json"),
             "receipt": None if not t else {"paypal_order_id": t.paypal_order_id, "paypal_capture_id": t.paypal_capture_id,
                                            "charged": f"{t.charge_amount} {t.charge_currency}", "payment_status": t.payment_status, **(t.receipt or {})},
             "payment_order": None if not po else {"paypal_order_id": po.paypal_order_id, "status": po.status,

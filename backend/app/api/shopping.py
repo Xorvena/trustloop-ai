@@ -80,7 +80,7 @@ def create_proposal(body: ProposalCreate, background: BackgroundTasks, user: Use
     p = svc.create_proposal(db, user_id=user.id, agent_code=body.agent_id, product_id=body.product_id,
                             request_text=body.request_text, rationale=body.rationale)
     mailer.queue_approval_email(background, db, p)  # only sends if the proposal is PENDING_APPROVAL
-    return proposal_out(p)
+    return proposal_out(p, svc.governance_snapshot(db, p))
 
 @router.get("/proposals", response_model=list[ProposalOut])
 def list_proposals(state: str | None = None, limit: int = 100, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -92,7 +92,8 @@ def list_proposals(state: str | None = None, limit: int = 100, user: User = Depe
 
 @router.get("/proposals/{pid}", response_model=ProposalOut)
 def get_proposal(pid: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return proposal_out(_own(db, user, pid))
+    p = _own(db, user, pid)
+    return proposal_out(p, svc.governance_snapshot(db, p))
 
 
 @router.post("/proposals/{pid}/amend", response_model=ProposalOut)
@@ -100,7 +101,7 @@ def amend_proposal(pid: str, body: ProposalAmend, background: BackgroundTasks, u
     """Changes transaction details after approval was requested; previous approval becomes INVALIDATED."""
     p = svc.amend(db, _own(db, user, pid), user_id=user.id, amount=body.amount, merchant=body.merchant)
     mailer.queue_approval_email(background, db, p, amended=True)  # a fresh human approval is required again
-    return proposal_out(p)
+    return proposal_out(p, svc.governance_snapshot(db, p))
  
 @router.post("/proposals/{pid}/cancel", response_model=ProposalOut)
 def cancel_proposal(pid: str, background: BackgroundTasks, user: User = Depends(current_user), db: Session = Depends(get_db)):
