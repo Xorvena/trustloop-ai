@@ -17,3 +17,9 @@ Backend-only PayPal credentials · bcrypt password hashing · JWT auth with owne
 11. Agent codes are globally unique (a user can see "already exists" for another user's code).
 12. Registration still answers `409 Email already registered` (it reveals that an address has an account). Login does not.
 13. `auth.login_failed` events for unknown e-mails have no owner and are not visible through the API; they are bounded only by the login rate limit.
+
+## Phase 2 notes
+- Gemini cannot influence any authorization decision: it is not an input to the policy engine, and revalidation never calls it.
+- Budget overspend by concurrent requests is prevented by a per-user lock plus state-derived reservations (tested with real threads on SQLite and PostgreSQL 16.2). It is not yet verified on Supabase's pooler; if you use a transaction-pooling connection string, confirm that row locks are held for the whole request (use a session-mode or direct connection).
+- Approval decisions are claimed atomically and cannot be replayed; refused attempts are audited.
+- Limits, expiry and blocklists are validated on the server; the UI checks are conveniences only.

@@ -2,6 +2,7 @@
 import { Send } from "lucide-react";
 import { useState } from "react";
 import { PolicyChecks, RiskSummary } from "@/components/shared/Checks";
+import { GovernancePanel } from "@/components/shared/Governance";
 import { PayPalCheckout } from "@/components/shopping/PayPalCheckout";
 import { BudgetPanel } from "@/components/shopping/BudgetPanel";
 import { ProductCard } from "@/components/shopping/ProductCard";
@@ -96,8 +97,8 @@ export default function Shop() {
           <div className="space-y-3 text-sm" key={refresh}>
             <div className="flex items-center justify-between"><p className="text-strong">{proposal.product_name} · {formatMoney(proposal.amount, proposal.currency)}</p><StatusBadge value={proposal.decision} /></div>
             <p className="text-slate-400">{proposal.decision_explanation.summary}</p>
-            <PolicyChecks checks={proposal.decision_explanation.checks} />
-            <RiskSummary risk={proposal.risk} />
+            {proposal.governance ? <GovernancePanel g={proposal.governance} currency={proposal.currency} />
+              : <><PolicyChecks checks={proposal.decision_explanation.checks} /><RiskSummary risk={proposal.risk} /></>}
             <div className="flex items-center gap-2"><span className="text-slate-500">State:</span><StatusBadge value={proposal.state} /></div>
             {proposal.state === "PENDING_APPROVAL" && <Link href="/approvals"><Button>Go to Approval Center</Button></Link>}
             {(proposal.state === "AUTHORIZED" || proposal.state === "PAYPAL_ORDER_CREATED") && <PayPalCheckout proposalId={proposal.id} onDone={reloadProposal} />}

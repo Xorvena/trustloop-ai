@@ -28,7 +28,8 @@ def create_agent(body: AgentCreate, user: User = Depends(current_user), db: Sess
     code = body.agent_id or f"agent_{secrets.token_hex(3)}"
     a = Agent(user_id=user.id, agent_code=code, name=body.agent_name, description=body.description,
               max_transaction=body.max_transaction, currency=body.currency.upper(),
-              allowed_categories=[c.strip().lower() for c in body.allowed_categories])
+              allowed_categories=[c.strip().lower() for c in body.allowed_categories],
+              daily_limit=body.daily_limit, weekly_limit=body.weekly_limit)
     db.add(a)
     try:
         db.flush()
@@ -36,7 +37,9 @@ def create_agent(body: AgentCreate, user: User = Depends(current_user), db: Sess
         db.rollback()
         raise HTTPException(409, "agent_id already exists.")
     audit.record(db, action="agent.created", actor=f"user:{user.id}", user_id=user.id,
-                 details={"agent_id": code, "max_transaction": str(a.max_transaction), "categories": a.allowed_categories})
+                 details={"agent_id": code, "max_transaction": str(a.max_transaction), "categories": a.allowed_categories,
+                          "daily_limit": str(a.daily_limit) if a.daily_limit is not None else None,
+                          "weekly_limit": str(a.weekly_limit) if a.weekly_limit is not None else None})
     trust.snapshot(db, a, "agent created (no history yet)")
     db.commit()
     return agent_out(db, a)
@@ -55,7 +58,11 @@ def get_agent(ident: str, user: User = Depends(current_user), db: Session = Depe
 @router.patch("/{ident}", response_model=AgentOut)
 def patch_agent(ident: str, body: AgentPatch, user: User = Depends(current_user), db: Session = Depends(get_db)):
     a = _own(db, user, ident)
-    before = {"status": a.status, "max_transaction": str(a.max_transaction), "categories": list(a.allowed_categories or [])}
+    def snap():
+        return {"status": a.status, "max_transaction": str(a.max_transaction), "categories": list(a.allowed_categories or []),
+                "daily_limit": str(a.daily_limit) if a.daily_limit is not None else None,
+                "weekly_limit": str(a.weekly_limit) if a.weekly_limit is not None else None}
+    before = snap()
     if a.status == "revoked" and body.status and body.status != "revoked":
         raise HTTPException(409, "A revoked agent cannot be reactivated; create a new agent.")
     if body.agent_name is not None: a.name = body.agent_name
@@ -63,7 +70,12 @@ def patch_agent(ident: str, body: AgentPatch, user: User = Depends(current_user)
     if body.max_transaction is not None: a.max_transaction = body.max_transaction
     if body.allowed_categories is not None: a.allowed_categories = [c.strip().lower() for c in body.allowed_categories]
     if body.status is not None: a.status = body.status
-    after = {"status": a.status, "max_transaction": str(a.max_transaction), "categories": list(a.allowed_categories or [])}
+    if "daily_limit" in body.model_fields_set: a.daily_limit = body.daily_limit      # explicit null removes the limit
+    if "weekly_limit" in body.model_fields_set: a.weekly_limit = body.weekly_limit
+    if a.daily_limit is not None and a.weekly_limit is not None and a.daily_limit > a.weekly_limit:
+        db.rollback()
+        raise HTTPException(422, "daily_limit cannot exceed weekly_limit.")
+    after = snap()
     audit.record(db, action="agent.permissions_changed", actor=f"user:{user.id}", user_id=user.id,
                  details={"agent_id": a.agent_code, "before": before, "after": after})
     db.commit()

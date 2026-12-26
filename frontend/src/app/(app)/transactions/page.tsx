@@ -2,6 +2,7 @@
 import { Search } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 import { PolicyChecks, RiskSummary } from "@/components/shared/Checks";
+import { GovernancePanel } from "@/components/shared/Governance";
 import { PayPalCheckout } from "@/components/shopping/PayPalCheckout";
 import { Button, Card, ConfirmDialog, EmptyState, ErrorState, Modal, PageHeader, SkeletonRows, StatusBadge, useToast } from "@/components/shared/ui";
 import { useApi } from "@/hooks/useApi";
@@ -29,8 +30,8 @@ function DetailView({ id, onChanged }: { id: string; onChanged: () => void }) {
   return (
     <div className="space-y-4 text-sm">
       <div className="flex items-center justify-between"><div><p className="font-medium text-strong">{data.product_name}</p><p className="text-slate-500">{data.merchant} · {formatMoney(data.amount, data.currency)}</p></div><StatusBadge value={data.state} /></div>
-      <PolicyChecks checks={p.decision_explanation.checks} />
-      <RiskSummary risk={p.risk} />
+      {p.governance ? <GovernancePanel g={p.governance} currency={data.currency} />
+        : <><PolicyChecks checks={p.decision_explanation.checks} /><RiskSummary risk={p.risk} /></>}
       {(data.state === "AUTHORIZED" || data.state === "PAYPAL_ORDER_CREATED") && <PayPalCheckout proposalId={data.id} onDone={done} />}
       {["PENDING_APPROVAL", "AUTHORIZED", "PAYPAL_ORDER_CREATED"].includes(data.state) && (
         <div><Button variant="danger" onClick={() => setConfirmCancel(true)}>Cancel this proposal</Button><p className="mt-1 text-xs text-slate-500">Unpaid. Cancelling frees its budget and makes it impossible to pay.</p></div>)}
