@@ -2,12 +2,13 @@
 import { Check, Clock, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { PolicyChecks, RiskSummary } from "@/components/shared/Checks";
+import { GovernancePanel } from "@/components/shared/Governance";
 import { PayPalCheckout } from "@/components/shopping/PayPalCheckout";
 import { ProductImage } from "@/components/shopping/ProductImage";
 import { Badge, Button, Card, ConfirmDialog, EmptyState, ErrorState, Modal, PageHeader, SkeletonRows, StatusBadge, useToast } from "@/components/shared/ui";
 import { useApi } from "@/hooks/useApi";
 import { api, ApiError } from "@/lib/api";
-import { formatMoney, timeLeft } from "@/lib/utils";
+import { formatDate, formatMoney, timeLeft } from "@/lib/utils";
 import type { Approval } from "@/types";
 
 export default function Approvals() {
@@ -48,9 +49,11 @@ export default function Approvals() {
                 </div>
               </div>
               <p className="mt-3 rounded-lg bg-navy-900 p-3 text-sm text-slate-300"><span className="text-slate-500">Why approval is needed: </span>{a.reason}</p>
-              <details className="mt-3 text-sm"><summary className="cursor-pointer text-violet-400">Policy checks and risk assessment</summary><div className="mt-2 space-y-3"><PolicyChecks checks={a.policy_evaluation.checks} /><RiskSummary risk={a.risk} /></div></details>
+              <details className="mt-3 text-sm" open><summary className="cursor-pointer text-violet-400">Governance details: decision, rules, budget and risk</summary>
+                <div className="mt-2">{a.governance ? <GovernancePanel g={a.governance} currency={a.currency} approval={{ status: a.status, expires_at: a.expires_at }} />
+                  : <div className="space-y-3"><PolicyChecks checks={a.policy_evaluation.checks} /><RiskSummary risk={a.risk} /></div>}</div></details>
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-                <span className={`flex items-center gap-1 text-sm ${left === "Expired" ? "text-bad" : "text-warn"}`}><Clock className="h-4 w-4" />{left}</span>
+                <span className={`flex items-center gap-1 text-sm ${left === "Expired" ? "text-bad" : "text-warn"}`}><Clock className="h-4 w-4" />{left}<span className="text-xs text-slate-500">· expires {formatDate(a.expires_at)}</span></span>
                 <div className="flex gap-2"><Button variant="danger" onClick={() => setPending({ a, decision: "reject" })}><X className="h-4 w-4" />Reject</Button>
                   <Button variant="success" disabled={left === "Expired"} onClick={() => setPending({ a, decision: "approve" })}><Check className="h-4 w-4" />Approve</Button></div>
               </div>

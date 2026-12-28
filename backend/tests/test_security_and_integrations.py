@@ -247,7 +247,8 @@ def test_risk_gemini_signals_are_advisory_and_capped(ctx, monkeypatch):
         p = ctx.propose("laptop", "HP-WAVE").json()
         assert p["risk"]["ai_used"] is True
         ai_points = sum(s["points"] for s in p["risk"]["ai_signals"])
-        assert p["risk"]["score"] <= 15 and ai_points >= 15  # capped contribution
+        assert len(p["risk"]["ai_signals"]) == 3 and ai_points == 0   # remarks are kept for display but carry no points (Phase 2)
+        assert p["risk"]["score"] == 0  # the score is deterministic only: Gemini cannot add to it
         assert p["decision"] == "APPROVED"  # advisory only; deterministic rules still decide
 
 

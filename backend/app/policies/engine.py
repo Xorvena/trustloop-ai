@@ -2,7 +2,16 @@
 
 Pure Python, no LLM, no I/O. Inputs are plain dataclasses so it is trivially testable.
 Deliberately takes NO trust-score input: a high trust score can never loosen a rule.
+It takes NO Gemini/LLM input either: the only risk input is the deterministic score from app.risk.engine.
 Precedence: BLOCKED > REVIEW > REQUIRES_APPROVAL > APPROVED.
+
+Rule precedence between levels (most restrictive wins; no rule at a lower level can loosen a higher one):
+  1. hard BLOCKS: agent identity/status/currency/category/max-transaction, missing/inactive/expired policy, blocked merchant,
+     overall budget, policy daily/weekly limits, agent daily/weekly limits, duplicate purchase, risk block threshold
+  2. REVIEW (human approval, never auto): merchant not on the allowlist (when enforced), risk review threshold
+  3. APPROVAL (human approval): amount above the approval threshold
+Policy limits (user-wide) and agent limits are independent ceilings: both must hold, so an agent limit can only tighten the policy.
+The merchant blocklist beats the allowlist. Missing governance information (no agent, no policy) fails closed.
 """
 from dataclasses import dataclass, field, asdict
 from decimal import Decimal
@@ -16,6 +25,8 @@ class AgentFacts:
     max_transaction: Decimal
     currency: str
     allowed_categories: tuple[str, ...]
+    daily_limit: Decimal | None = None   # per-agent rolling 24 h ceiling
+    weekly_limit: Decimal | None = None  # per-agent rolling 7 day ceiling
 
 
 @dataclass(frozen=True)
@@ -29,6 +40,9 @@ class PolicyFacts:
     auto_approve_enabled: bool = True
     risk_review_threshold: int = 60
     risk_block_threshold: int = 90
+    daily_limit: Decimal | None = None    # user-wide rolling 24 h ceiling
+    weekly_limit: Decimal | None = None   # user-wide rolling 7 day ceiling
+    lifecycle: str = "active"             # active | expired : anything but "active" fails closed
 
 
 @dataclass(frozen=True)
@@ -43,10 +57,15 @@ class ProposalFacts:
 
 @dataclass(frozen=True)
 class ContextFacts:
-    committed_spend: Decimal  # captured/authorized/order-created spend in policy currency
+    committed_spend: Decimal  # budget already held by OTHER proposals in policy currency: reserved (pending/authorized/order created) + captured
     approved_merchants: frozenset[str]
     duplicate_exists: bool
-    risk_score: int = 0
+    risk_score: int = 0  # DETERMINISTIC score only (never includes advisory AI signals)
+    window_spend_daily: Decimal = Decimal(0)    # other proposals, all agents, rolling 24 h (reserved + captured)
+    window_spend_weekly: Decimal = Decimal(0)   # other proposals, all agents, rolling 7 days
+    agent_spend_daily: Decimal = Decimal(0)     # other proposals of THIS agent, rolling 24 h
+    agent_spend_weekly: Decimal = Decimal(0)
+    blocked_merchants: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -99,9 +118,24 @@ def evaluate(agent: AgentFacts, policy: PolicyFacts | None, proposal: ProposalFa
     add("max_transaction", proposal.amount <= agent.max_transaction, "BLOCK",
         f"Amount {proposal.amount} <= agent max transaction {agent.max_transaction}.",
         f"Amount {proposal.amount} exceeds agent max transaction {agent.max_transaction}.")
+    # agent-specific rolling spending limits (independent of, and only ever stricter than, the policy's)
+    for rule, limit, spent, label in (("agent_daily_limit", agent.daily_limit, ctx.agent_spend_daily, "24 h"),
+                                       ("agent_weekly_limit", agent.weekly_limit, ctx.agent_spend_weekly, "7 day")):
+        if limit is not None:
+            room = max(limit - spent, Decimal(0))
+            add(rule, proposal.amount <= room, "BLOCK",
+                f"Amount {proposal.amount} fits this agent's {label} limit (limit {limit}, already used {spent}).",
+                f"Amount {proposal.amount} exceeds this agent's {label} limit (limit {limit}, already used {spent}, {room} left).")
+    # merchant blocklist: independent of the policy and of the allowlist; a blocked merchant is never purchasable
+    if ctx.blocked_merchants:
+        blocked = _norm(proposal.merchant) in {_norm(m) for m in ctx.blocked_merchants}
+        add("blocked_merchant", not blocked, "BLOCK", f"Merchant '{proposal.merchant}' is not blocked.",
+            f"Merchant '{proposal.merchant}' is on your blocklist; purchases from it are never allowed.")
     # 11 policy validity
-    policy_ok = policy is not None and policy.is_active
-    add("policy_valid", policy_ok, "BLOCK", "An active policy applies.", "No active policy; refusing to spend (fail closed).")
+    policy_ok = policy is not None and policy.is_active and policy.lifecycle == "active"
+    add("policy_valid", policy_ok, "BLOCK", "An active policy applies.",
+        "No active policy; refusing to spend (fail closed)." if policy is None or not policy.is_active
+        else f"Policy is {policy.lifecycle}; refusing to spend (fail closed).")
     # 12 state validity
     add("state_valid", proposal.state in EVALUABLE_STATES, "BLOCK",
         f"Proposal state {proposal.state} is evaluable.", f"Proposal state {proposal.state} cannot be evaluated/executed.")
@@ -114,7 +148,16 @@ def evaluate(agent: AgentFacts, policy: PolicyFacts | None, proposal: ProposalFa
         remaining = policy.max_budget - ctx.committed_spend
         add("budget_remaining", proposal.amount <= remaining, "BLOCK",
             f"Amount {proposal.amount} fits remaining budget {remaining}.",
-            f"Amount {proposal.amount} exceeds remaining budget {remaining} (max budget {policy.max_budget}, already committed {ctx.committed_spend}).")
+            f"Amount {proposal.amount} exceeds remaining budget {remaining} (max budget {policy.max_budget}, already committed {ctx.committed_spend}, "
+            "counting pending, authorized and captured purchases).")
+        # 6b policy-wide rolling windows
+        for rule, limit, spent, label in (("daily_limit", policy.daily_limit, ctx.window_spend_daily, "24 h"),
+                                           ("weekly_limit", policy.weekly_limit, ctx.window_spend_weekly, "7 day")):
+            if limit is not None:
+                room = max(limit - spent, Decimal(0))
+                add(rule, proposal.amount <= room, "BLOCK",
+                    f"Amount {proposal.amount} fits the {label} limit (limit {limit}, already used {spent}).",
+                    f"Amount {proposal.amount} exceeds the {label} limit (limit {limit}, already used {spent}, {room} left).")
         # 8 duplicates
         if policy.duplicate_purchase_check:
             add("duplicate_purchase", not ctx.duplicate_exists, "BLOCK",
