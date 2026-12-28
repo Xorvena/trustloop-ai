@@ -1,4 +1,5 @@
 """Purchase proposal lifecycle: create -> risk -> deterministic evaluation -> state/approval routing."""
+import dataclasses
 import logging
 from datetime import timedelta
 from decimal import Decimal
@@ -11,16 +12,18 @@ from app.agents import gemini
 from app.approvals import service as approvals
 from app.audit import service as audit
 from app.core.errors import ServiceError
-from app.models import (Agent, ApprovedMerchant, Approval, ApprovalStatus, Policy, Product, ProposalState as S,
-                        PurchaseProposal, RiskAssessment, utcnow)
+from app.models import (Agent, ApprovedMerchant, Approval, ApprovalStatus, BlockedMerchant, Policy, Product, ProposalState as S,
+                        PurchaseProposal, RiskAssessment, as_utc, utcnow)
 from app.policies import engine
 from app.risk import engine as risk
+from app.risk import provenance
+from app.services import budget as budgets
 from app.services import state_machine as sm
 from app.services import trust
 
 log = logging.getLogger("trustloop.proposals")
 
-COMMITTED = (S.AUTHORIZED.value, S.PAYPAL_ORDER_CREATED.value, S.CAPTURED.value)
+COMMITTED = budgets.COUNTED  # states that hold budget: pending/authorized/order-created (reserved) and captured (spent)
 IN_FLIGHT = (S.PENDING_APPROVAL.value, S.AUTHORIZED.value, S.PAYPAL_ORDER_CREATED.value, S.CAPTURED.value)
 
 
@@ -45,34 +48,47 @@ def active_policy(db: Session, user_id: str) -> Policy | None:
                       .order_by(Policy.updated_at.desc())).first()
 
 
+def policy_lifecycle(p: Policy | None) -> str:
+    """active | inactive | expired (timezone-aware comparison; an expired policy fails closed)."""
+    if p is None or not p.is_active:
+        return "inactive"
+    if p.expires_at is not None and utcnow() >= as_utc(p.expires_at):
+        return "expired"
+    return "active"
+
+
 def _policy_facts(p: Policy | None) -> engine.PolicyFacts | None:
     if p is None:
         return None
     return engine.PolicyFacts(is_active=p.is_active, currency=p.currency, max_budget=p.max_budget,
                               approval_threshold=p.approval_threshold, approved_merchants_only=p.approved_merchants_only,
                               duplicate_purchase_check=p.duplicate_purchase_check, auto_approve_enabled=p.auto_approve_enabled,
-                              risk_review_threshold=p.risk_review_threshold, risk_block_threshold=p.risk_block_threshold)
+                              risk_review_threshold=p.risk_review_threshold, risk_block_threshold=p.risk_block_threshold,
+                              daily_limit=p.daily_limit, weekly_limit=p.weekly_limit,
+                              lifecycle="expired" if policy_lifecycle(p) == "expired" else "active")
 
 
 def _agent_facts(agent: Agent | None, user_id: str) -> engine.AgentFacts:
     if agent is None:
         return engine.AgentFacts(False, False, "inactive", Decimal(0), "", ())
     return engine.AgentFacts(True, agent.user_id == user_id, agent.status, agent.max_transaction, agent.currency,
-                             tuple(agent.allowed_categories or ()))
+                             tuple(agent.allowed_categories or ()), daily_limit=agent.daily_limit, weekly_limit=agent.weekly_limit)
 
 
-def _context(db: Session, p: PurchaseProposal, policy: Policy | None, risk_score: int) -> engine.ContextFacts:
-    committed = db.scalar(select(func.coalesce(func.sum(PurchaseProposal.amount), 0)).where(
-        PurchaseProposal.user_id == p.user_id, PurchaseProposal.state.in_(COMMITTED), PurchaseProposal.id != p.id,
-        PurchaseProposal.currency == (policy.currency if policy else p.currency)))
+def _context(db: Session, p: PurchaseProposal, policy: Policy | None, risk_score: int = 0) -> engine.ContextFacts:
+    snap = budgets.spend_snapshot(db, p.user_id, policy.currency if policy else p.currency, exclude_proposal_id=p.id, agent_id=p.agent_id)
     merchants = frozenset(m for (m,) in db.execute(select(ApprovedMerchant.name).where(ApprovedMerchant.user_id == p.user_id)))
+    blocked = frozenset(m for (m,) in db.execute(select(BlockedMerchant.name).where(BlockedMerchant.user_id == p.user_id)))
     dup = db.scalar(select(func.count()).select_from(PurchaseProposal).where(
         PurchaseProposal.user_id == p.user_id, PurchaseProposal.product_id == p.product_id,
         PurchaseProposal.state.in_(IN_FLIGHT), PurchaseProposal.id != p.id)) > 0
-    return engine.ContextFacts(committed_spend=Decimal(committed), approved_merchants=merchants, duplicate_exists=dup, risk_score=risk_score)
+    return engine.ContextFacts(committed_spend=snap.committed, approved_merchants=merchants, duplicate_exists=dup, risk_score=risk_score,
+                               window_spend_daily=snap.daily, window_spend_weekly=snap.weekly, agent_spend_daily=snap.agent_daily,
+                               agent_spend_weekly=snap.agent_weekly, blocked_merchants=blocked)
 
 
-def _risk(db: Session, p: PurchaseProposal, policy: Policy | None, ctx: engine.ContextFacts, product: Product | None) -> risk.RiskResult:
+def _risk(db: Session, p: PurchaseProposal, policy: Policy | None, ctx: engine.ContextFacts, product: Product | None,
+          *, use_ai: bool = True) -> risk.RiskResult:
     agent = p.agent
     window = (policy.frequency_window_minutes if policy else 60)
     since = utcnow() - timedelta(minutes=window)
@@ -90,7 +106,7 @@ def _risk(db: Session, p: PurchaseProposal, policy: Policy | None, ctx: engine.C
         recent_attempts_same_product=same, recent_attempts_agent=anyp, frequency_limit=policy.frequency_limit if policy else 5,
         untrusted_texts=texts)
     ai_signals = None
-    if gemini.is_configured():
+    if use_ai and gemini.is_configured():  # advisory remarks only; never queried while revalidating, and never part of the score
         try:
             out = gemini.generate_structured(AI_RISK_SYSTEM, f"Amount {p.amount} {p.currency}, merchant {p.merchant}, category {p.category}.\n"
                                              f"<untrusted>\n{chr(10).join(texts)}\n</untrusted>", AIRisk)
@@ -103,21 +119,27 @@ def _risk(db: Session, p: PurchaseProposal, policy: Policy | None, ctx: engine.C
 
 
 def evaluate(db: Session, p: PurchaseProposal, *, persist_risk: bool = True) -> tuple[engine.Evaluation, risk.RiskResult]:
-    """Pure-ish: computes risk + deterministic decision. Gemini signals are advisory inputs to the score only."""
+    """Computes the deterministic risk score and the deterministic decision.
+
+    Gemini is consulted only when the result is persisted for display (proposal creation / amendment), and its remarks are stored
+    beside the score, never inside it. Revalidation (persist_risk=False) makes no Gemini call at all, so the same proposal state
+    always yields the same decision no matter what Gemini says, or whether it is reachable."""
     policy = active_policy(db, p.user_id)
     product = db.get(Product, p.product_id)
     ctx0 = _context(db, p, policy, 0)
-    rr = _risk(db, p, policy, ctx0, product)
-    ctx = _context(db, p, policy, rr.score)
+    rr = _risk(db, p, policy, ctx0, product, use_ai=persist_risk)
+    ctx = dataclasses.replace(ctx0, risk_score=rr.score)
     facts = engine.ProposalFacts(p.amount, p.currency, p.merchant, p.category, p.product_id, p.state)
     ev = engine.evaluate(_agent_facts(p.agent, p.user_id), _policy_facts(policy), facts, ctx)
     if persist_risk:
         existing = db.scalars(select(RiskAssessment).where(RiskAssessment.proposal_id == p.id)).first()
         if existing:
             existing.score, existing.level, existing.signals, existing.ai_signals, existing.ai_used = rr.score, rr.level, rr.signals, rr.ai_signals, rr.ai_used
+            existing.score_basis = provenance.DETERMINISTIC   # recomputed now with the Phase 2 formula (only reachable through an explicit, audited amend)
             p.risk = existing
         else:
-            p.risk = RiskAssessment(proposal_id=p.id, score=rr.score, level=rr.level, signals=rr.signals, ai_signals=rr.ai_signals, ai_used=rr.ai_used)
+            p.risk = RiskAssessment(proposal_id=p.id, score=rr.score, level=rr.level, signals=rr.signals, ai_signals=rr.ai_signals, ai_used=rr.ai_used,
+                                    score_basis=provenance.DETERMINISTIC)
             db.add(p.risk)
         db.flush()
     p.policy_id = policy.id if policy else None
@@ -159,8 +181,9 @@ def create_proposal(db: Session, *, user_id: str, agent_code: str, product_id: s
     agent = db.scalars(select(Agent).where(Agent.agent_code == agent_code, Agent.user_id == user_id)).first()
     if not agent:  # identity validated server-side; a foreign/unknown agent never gets a proposal
         raise ServiceError(404, "agent_not_found", "Agent not found for this user.")
-    if approvals.expire_stale(db, user_id):   # release budget held by expired, unpaid authorizations before evaluating
-        db.commit()
+    budgets.lock_user_budget(db, user_id)     # check-and-reserve is serialised per user until this request commits (see services/budget.py)
+    if approvals.expire_stale(db, user_id):   # release budget held by expired approvals/authorizations before evaluating
+        db.flush()
     product = db.get(Product, product_id)
     if not product:
         raise ServiceError(404, "product_not_found", "Product not found.")
@@ -188,7 +211,16 @@ def amend(db: Session, p: PurchaseProposal, *, user_id: str, amount: Decimal | N
     """Change transaction details after approval was requested/granted: invalidates approvals and forces re-evaluation."""
     if p.state not in (S.PENDING_APPROVAL.value, S.AUTHORIZED.value):
         raise ServiceError(409, "invalid_state", f"Cannot amend a proposal in state {p.state}.")
+    budgets.lock_user_budget(db, user_id)     # an amended amount may raise the reserved total: re-check under the per-user lock
+    approvals.expire_stale(db, user_id)
+    db.refresh(p)
+    if p.state not in (S.PENDING_APPROVAL.value, S.AUTHORIZED.value):  # lost a race with a cancel/expiry while waiting for the lock
+        raise ServiceError(409, "invalid_state", f"Cannot amend a proposal in state {p.state}.")
     old = {"amount": str(p.amount), "merchant": p.merchant}
+    # The amend below recomputes the stored risk score. Keep what it replaces in the audit trail so the change is never silent.
+    risk_before = {"score": p.risk.score, "level": p.risk.level, "score_basis": provenance.basis_of(p.risk),
+                   "advisory_points_on_file": provenance.advisory_points_on_file(p.risk),
+                   "advisory_points_max_included": provenance.advisory_points_max_included(p.risk)} if p.risk else None
     if amount is not None:
         p.amount = amount
     if merchant is not None:
@@ -196,7 +228,7 @@ def amend(db: Session, p: PurchaseProposal, *, user_id: str, amount: Decimal | N
     approvals.invalidate_open(db, p, "transaction details amended", f"user:{user_id}")
     sm.transition(db, p, S.EVALUATED, actor=f"user:{user_id}", reason="details amended; re-evaluation required")
     audit.record(db, action="proposal.amended", actor=f"user:{user_id}", user_id=user_id, proposal_id=p.id,
-                 details={"before": old, "after": {"amount": str(p.amount), "merchant": p.merchant}})
+                 details={"before": old, "after": {"amount": str(p.amount), "merchant": p.merchant}, "risk_before": risk_before})
     ev, _ = evaluate(db, p)
     p.decision, p.decision_explanation = ev.decision, ev.to_dict()
     policy = active_policy(db, user_id)
@@ -231,6 +263,66 @@ def cancel(db: Session, p: PurchaseProposal, *, user_id: str) -> PurchaseProposa
     return p
 
 
+def _limit_view(limit: Decimal | None, used: Decimal) -> dict | None:
+    if limit is None:
+        return None
+    return {"limit": str(limit), "used": str(used), "remaining": str(max(limit - used, Decimal(0)))}
+
+
+def budget_overview(db: Session, user_id: str, policy: Policy | None, agent: Agent | None = None, *, exclude_proposal_id: str | None = None) -> dict:
+    """Every limit that applies, with what is spent (captured), reserved (pending/authorized/order created) and what is left."""
+    cur = policy.currency if policy else "INR"
+    snap = budgets.spend_snapshot(db, user_id, cur, exclude_proposal_id=exclude_proposal_id, agent_id=agent.id if agent else None)
+    out = {"currency": cur, "reserved": str(snap.reserved), "spent": str(snap.spent), "committed": str(snap.committed),
+           "overall": None, "daily": None, "weekly": None, "agent_daily": None, "agent_weekly": None}
+    if policy:
+        out["overall"] = {"limit": str(policy.max_budget), "used": str(snap.committed), "remaining": str(policy.max_budget - snap.committed)}
+        out["daily"] = _limit_view(policy.daily_limit, snap.daily)
+        out["weekly"] = _limit_view(policy.weekly_limit, snap.weekly)
+    if agent:
+        out["agent_daily"] = _limit_view(agent.daily_limit, snap.agent_daily)
+        out["agent_weekly"] = _limit_view(agent.weekly_limit, snap.agent_weekly)
+    return out
+
+
+def governance_snapshot(db: Session, p: PurchaseProposal) -> dict:
+    """Everything the UI needs to explain a decision. The deterministic part is derived from stored rule results and live budget
+    accounting; the advisory (Gemini) part is kept in its own section and is explicitly marked as not part of the decision."""
+    policy = db.get(Policy, p.policy_id) if p.policy_id else active_policy(db, p.user_id)
+    checks = list((p.decision_explanation or {}).get("checks", []))
+    rr = p.risk
+    holds = p.state in budgets.RESERVING
+    basis = provenance.basis_of(rr)
+    raw_pts, max_pts = provenance.advisory_points_on_file(rr), provenance.advisory_points_max_included(rr)
+    legacy = rr is not None and basis != provenance.DETERMINISTIC
+    return {
+        "decision": p.decision,
+        "state": p.state,
+        # Honest about history: a decision taken with a Phase 1 score may have been influenced by AI points, so it is not called deterministic.
+        "decided_by": "policy_engine_with_legacy_risk_score" if legacy else "deterministic_policy_engine",
+        "summary": (p.decision_explanation or {}).get("summary", ""),
+        "rules": checks,
+        "why_not_auto_approved": [c["detail"] for c in checks if not c["passed"]],
+        "risk": {"score": rr.score if rr else None, "level": rr.level if rr else None, "signals": rr.signals if rr else [],
+                 "review_threshold": policy.risk_review_threshold if policy else None, "block_threshold": policy.risk_block_threshold if policy else None,
+                 "score_basis": basis if rr else None, "advisory_points_on_file": raw_pts, "advisory_points_max_included": max_pts,
+                 "source": "deterministic" if rr and not legacy else "legacy_unverified" if rr else None,
+                 "note": (f"Recorded before Phase 2, when AI advisory remarks could add points to this score. Provenance of the number is not "
+                          f"recorded, so it is shown as stored and not called deterministic. The AI remarks on file carry {raw_pts} raw point(s); Phase 1 capped the "
+                          f"AI's total contribution at {provenance.LEGACY_AI_CAP}, so at most {max_pts} of them could be part of this score."
+                          if legacy else None)},
+        "budget": budget_overview(db, p.user_id, policy, p.agent),
+        "this_proposal_holds_budget": holds, "this_proposal_amount": str(p.amount),
+        "policy": {"id": policy.id, "name": policy.name, "lifecycle": policy_lifecycle(policy),
+                   "expires_at": policy.expires_at} if policy else None,
+        "advisory": {"source": "gemini_advisory", "used": bool(rr and rr.ai_used), "signals": rr.ai_signals if rr else [],
+                     "note": ("This assessment predates Phase 2: its stored score may include the points shown on these AI remarks. Nothing has been "
+                              "recalculated or rewritten." if legacy else
+                              "Advisory remarks from an AI model. They are shown for your information only and never change the score, the decision, "
+                              "approval requirements or limits.")},
+    }
+
+
 def budget_status(db: Session, user_id: str) -> dict:
     """What the active policy's budget looks like right now, and which proposals are holding it."""
     if approvals.expire_stale(db, user_id):
@@ -239,13 +331,18 @@ def budget_status(db: Session, user_id: str) -> dict:
     rows = list(db.scalars(select(PurchaseProposal).where(PurchaseProposal.user_id == user_id, PurchaseProposal.state.in_(COMMITTED))
                            .order_by(PurchaseProposal.created_at.desc())).unique())
     cur = policy.currency if policy else "INR"
-    committed = sum((r.amount for r in rows if r.currency == cur), Decimal(0))
+    ov = budget_overview(db, user_id, policy)
     items = []
     for r in rows:
-        ap = db.scalars(select(Approval).where(Approval.proposal_id == r.id, Approval.status == ApprovalStatus.APPROVED.value)
+        ap = db.scalars(select(Approval).where(Approval.proposal_id == r.id, Approval.status.in_([ApprovalStatus.APPROVED.value, ApprovalStatus.PENDING.value]))
                         .order_by(Approval.created_at.desc())).first()
         items.append({"proposal_id": r.id, "product_name": r.product_name, "merchant": r.merchant, "amount": str(r.amount), "currency": r.currency,
                       "state": r.state, "cancellable": r.state in CANCELLABLE, "created_at": r.created_at,
+                      "holds_budget_as": "reserved" if r.state in budgets.RESERVING else "spent",
                       "authorization_expires_at": ap.expires_at if ap and r.state != S.CAPTURED.value else None})
     return {"policy_active": policy is not None, "currency": cur, "max_budget": str(policy.max_budget) if policy else None,
-            "committed": str(committed), "remaining": str(policy.max_budget - committed) if policy else None, "items": items}
+            "committed": ov["committed"], "reserved": ov["reserved"], "spent": ov["spent"],
+            "remaining": str(policy.max_budget - Decimal(ov["committed"])) if policy else None,
+            "limits": {k: ov[k] for k in ("overall", "daily", "weekly")},
+            "policy_lifecycle": policy_lifecycle(policy) if policy else None,
+            "policy_expires_at": policy.expires_at if policy else None, "items": items}

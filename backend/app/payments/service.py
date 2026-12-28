@@ -65,7 +65,14 @@ def revalidate_for_execution(db: Session, p: PurchaseProposal) -> Approval:
         raise ServiceError(409, "approval_invalidated", "Transaction details changed after approval; approval is invalid.")
     failures = proposal_svc.revalidation_failures(db, p)
     if failures:
-        sm.transition(db, p, S.BLOCKED, actor="system", reason="revalidation failed before payment")
+        # AUTHORIZED can still be BLOCKED; once a PayPal order exists the only terminal exit is FAILED (and the order is retired so it
+        # can no longer be captured). Either way the proposal stops holding budget and the caller gets the same clear 409.
+        target = S.BLOCKED if p.state == S.AUTHORIZED.value else S.FAILED
+        if target == S.FAILED:
+            po = db.scalars(select(PaymentOrder).where(PaymentOrder.proposal_id == p.id)).first()
+            if po and po.status in ("CREATED", "CAPTURING"):
+                po.status = "FAILED"
+        sm.transition(db, p, target, actor="system", reason="revalidation failed before payment")
         audit.record(db, action="payment.rejected_revalidation", actor="system", user_id=p.user_id, proposal_id=p.id, details={"failures": failures})
         db.commit()
         raise ServiceError(409, "revalidation_failed", "Policy revalidation failed; payment blocked.", {"failures": failures})

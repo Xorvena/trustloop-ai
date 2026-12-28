@@ -82,6 +82,9 @@ class Agent(Base):
     max_transaction: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     currency: Mapped[str] = mapped_column(String(3), default="INR")
     allowed_categories: Mapped[list] = mapped_column(JSON, default=list)
+    # Optional per-agent rolling-window spending ceilings (NULL = no agent-specific limit). They can only tighten the policy's limits.
+    daily_limit: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    weekly_limit: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow, onupdate=utcnow)
 
@@ -103,6 +106,10 @@ class Policy(Base):
     risk_block_threshold: Mapped[int] = mapped_column(Integer, default=90)
     frequency_limit: Mapped[int] = mapped_column(Integer, default=5)
     frequency_window_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    # Rolling 24 h / 7 day ceilings across ALL of the user's agents (NULL = not set). max_budget stays the overall ceiling.
+    daily_limit: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    weekly_limit: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)  # timezone-aware; after this the policy fails closed
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow, onupdate=utcnow)
@@ -111,6 +118,16 @@ class Policy(Base):
 class ApprovedMerchant(Base):
     __tablename__ = "approved_merchants"
     __table_args__ = (UniqueConstraint("user_id", "name", name="uq_merchant_per_user"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
+
+
+class BlockedMerchant(Base):
+    """User-level merchant blocklist. A blocked merchant is a hard BLOCK that no allowlist entry, approval or risk score can override."""
+    __tablename__ = "blocked_merchants"
+    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_blocked_merchant_per_user"),)
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     name: Mapped[str] = mapped_column(String(160))
@@ -179,6 +196,10 @@ class RiskAssessment(Base):
     signals: Mapped[list] = mapped_column(JSON, default=list)  # deterministic
     ai_signals: Mapped[list] = mapped_column(JSON, default=list)  # advisory (Gemini)
     ai_used: Mapped[bool] = mapped_column(Boolean, default=False)
+    # How `score` was produced. "deterministic" = rule signals only (Phase 2 onward, written explicitly). NULL = recorded before this
+    # column existed (Phase 1 or earlier), when Gemini advisory points could be added to the score: provenance is NOT established, so
+    # such rows are reported as "legacy" and are never relabelled or rewritten.
+    score_basis: Mapped[str | None] = mapped_column(String(24), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
     proposal: Mapped[PurchaseProposal] = relationship(back_populates="risk")
 

@@ -13,7 +13,7 @@ export default function Agents() {
   const toast = useToast();
   const cats = useApi<{ categories: Record<string, string[]> }>("/api/products/categories");
   const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState({ agent_name: "", description: "", max_transaction: "75000" });
+  const [form, setForm] = useState({ agent_name: "", description: "", max_transaction: "75000", daily_limit: "", weekly_limit: "" });
   const [chosen, setChosen] = useState<string[]>(["electronics"]);
   const [confirm, setConfirm] = useState<{ agent: Agent; status: "inactive" | "revoked" } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -21,7 +21,8 @@ export default function Agents() {
   async function create(e: React.FormEvent) {
     e.preventDefault(); setBusy(true);
     try {
-      await api("/api/agents", { method: "POST", body: { ...form, allowed_categories: chosen } });
+      await api("/api/agents", { method: "POST", body: { agent_name: form.agent_name, description: form.description, max_transaction: form.max_transaction, allowed_categories: chosen,
+        ...(form.daily_limit ? { daily_limit: form.daily_limit } : {}), ...(form.weekly_limit ? { weekly_limit: form.weekly_limit } : {}) } });
       toast("ok", "Agent created"); setCreating(false); reload();
     } catch (x) { toast("err", x instanceof ApiError ? x.message : "Failed"); } finally { setBusy(false); }
   }
@@ -47,7 +48,9 @@ export default function Agents() {
               <div><p className="font-medium text-strong">{a.agent_name}</p><p className="font-mono text-xs text-slate-500">{a.agent_id}</p></div></div><StatusBadge value={a.status} /></div>
             <p className="mt-3 min-h-[2.5rem] text-sm text-slate-400">{a.description || "No description."}</p>
             <dl className="mt-3 grid grid-cols-2 gap-2 text-sm"><div><dt className="text-xs text-slate-500">Max per transaction</dt><dd className="text-slate-200">{formatMoney(a.max_transaction, a.currency)}</dd></div>
-              <div><dt className="text-xs text-slate-500">Trust score</dt><dd className="text-slate-200">{a.trust_score ?? "—"}/100</dd></div></dl>
+              <div><dt className="text-xs text-slate-500">Trust score</dt><dd className="text-slate-200">{a.trust_score ?? "—"}/100</dd></div>
+              {a.daily_limit && <div><dt className="text-xs text-slate-500">Daily limit</dt><dd className="text-slate-200">{formatMoney(a.daily_limit, a.currency)}</dd></div>}
+              {a.weekly_limit && <div><dt className="text-xs text-slate-500">Weekly limit</dt><dd className="text-slate-200">{formatMoney(a.weekly_limit, a.currency)}</dd></div>}</dl>
             <div className="mt-3 flex flex-wrap gap-1">{a.allowed_categories.length ? a.allowed_categories.map((c) => <Badge key={c} tone="violet">{c}</Badge>) : <Badge tone="red">no categories (all blocked)</Badge>}</div>
             <div className="mt-4 flex flex-wrap gap-2">
               {a.status === "active" && <Button variant="outline" onClick={() => setConfirm({ agent: a, status: "inactive" })}>Deactivate</Button>}
@@ -61,6 +64,10 @@ export default function Agents() {
           <Input label="Agent name" required value={form.agent_name} onChange={(e) => setForm({ ...form, agent_name: e.target.value })} placeholder="LaptopShoppingAgent" />
           <Input label="Description" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
           <Input label="Max transaction (INR)" type="number" min="1" step="0.01" required value={form.max_transaction} onChange={(e) => setForm({ ...form, max_transaction: e.target.value })} />
+          <div className="grid grid-cols-2 gap-3">
+            <Input label="Daily limit (optional)" type="number" min="0.01" step="0.01" value={form.daily_limit} onChange={(e) => setForm({ ...form, daily_limit: e.target.value })} />
+            <Input label="Weekly limit (optional)" type="number" min="0.01" step="0.01" value={form.weekly_limit} onChange={(e) => setForm({ ...form, weekly_limit: e.target.value })} />
+          </div>
           <fieldset>
             <legend className="mb-1 flex items-center justify-between text-sm text-slate-400"><span>Allowed categories</span>
               <span className="flex gap-3 text-xs"><button type="button" className="text-violet-400 hover:underline" onClick={() => setChosen(Object.keys(cats.data?.categories ?? {}))}>Select all</button><button type="button" className="text-slate-500 hover:underline" onClick={() => setChosen([])}>Clear</button></span></legend>
