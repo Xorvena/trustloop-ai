@@ -4,6 +4,7 @@ Endpoints used (PayPal REST, sandbox base https://api-m.sandbox.paypal.com):
   POST /v1/oauth2/token                          client_credentials
   POST /v2/checkout/orders                       create order (intent CAPTURE), PayPal-Request-Id for idempotency
   POST /v2/checkout/orders/{id}/capture          capture approved order, PayPal-Request-Id for idempotency
+  GET  /v2/checkout/orders/{id}                  look up an order to reconcile an uncertain capture
   POST /v1/notifications/verify-webhook-signature  verify webhook authenticity
 """
 import time
@@ -27,6 +28,10 @@ class PayPalError(Exception):
         return []
 
 
+class PayPalNotSent(PayPalError):
+    """The request never left this server (no access token), so nothing can have happened at PayPal."""
+
+
 class PayPalClient:
     def __init__(self, transport: httpx.BaseTransport | None = None):
         s = get_settings()
@@ -40,23 +45,30 @@ class PayPalClient:
     def _auth(self) -> str:
         if self._token and time.time() < self._exp - 30:
             return self._token
-        r = self._http.post("/v1/oauth2/token", data={"grant_type": "client_credentials"},
-                            auth=(self._s.paypal_client_id, self._s.paypal_client_secret))
-        if r.status_code != 200:
-            raise PayPalError(r.status_code, "oauth failed")
-        j = r.json()
-        self._token, self._exp = j["access_token"], time.time() + int(j.get("expires_in", 300))
+        try:
+            r = self._http.post("/v1/oauth2/token", data={"grant_type": "client_credentials"},
+                                auth=(self._s.paypal_client_id, self._s.paypal_client_secret))
+            if r.status_code != 200:
+                raise PayPalNotSent(r.status_code, "oauth failed")
+            j = r.json()
+            self._token, self._exp = j["access_token"], time.time() + int(j.get("expires_in", 300))
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            raise PayPalNotSent(0, f"oauth failed: {type(exc).__name__}") from exc
         return self._token
 
-    def _req(self, method: str, path: str, *, json: dict | None = None, request_id: str | None = None) -> dict:
-        headers = {"Authorization": f"Bearer {self._auth()}", "Content-Type": "application/json"}
+    def _req(self, method: str, path: str, *, json: dict | None = None, request_id: str | None = None,
+             extra_headers: dict | None = None) -> dict:
+        headers = {"Authorization": f"Bearer {self._auth()}", "Content-Type": "application/json", **(extra_headers or {})}
         if request_id:
             headers["PayPal-Request-Id"] = request_id
         try:
             r = self._http.request(method, path, json=json, headers=headers)
         except httpx.HTTPError as exc:
             raise PayPalError(0, f"network error: {type(exc).__name__}") from exc
-        body = r.json() if r.content else {}
+        try:
+            body = r.json() if r.content else {}
+        except ValueError as exc:
+            raise PayPalError(r.status_code, "unreadable response") from exc
         if r.status_code >= 400:
             raise PayPalError(r.status_code, body)
         return body
@@ -71,7 +83,11 @@ class PayPalClient:
         return self._req("POST", "/v2/checkout/orders", json=payload, request_id=request_id)
 
     def capture_order(self, order_id: str, request_id: str) -> dict:
-        return self._req("POST", f"/v2/checkout/orders/{order_id}/capture", json={}, request_id=request_id)
+        return self._req("POST", f"/v2/checkout/orders/{order_id}/capture", json={}, request_id=request_id,
+                         extra_headers={"Prefer": "return=representation"})
+
+    def get_order(self, order_id: str) -> dict:
+        return self._req("GET", f"/v2/checkout/orders/{order_id}")
 
     def verify_webhook(self, headers: dict, event: dict) -> bool:
         h = {k.lower(): v for k, v in headers.items()}

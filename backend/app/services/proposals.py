@@ -14,6 +14,7 @@ from app.audit import service as audit
 from app.core.errors import ServiceError
 from app.models import (Agent, ApprovedMerchant, Approval, ApprovalStatus, BlockedMerchant, Policy, Product, ProposalState as S,
                         PurchaseProposal, RiskAssessment, as_utc, utcnow)
+from app.payments import state as pay_state
 from app.policies import engine
 from app.risk import engine as risk
 from app.risk import provenance
@@ -207,8 +208,8 @@ def create_proposal(db: Session, *, user_id: str, agent_code: str, product_id: s
     return p
 
 
-def amend(db: Session, p: PurchaseProposal, *, user_id: str, amount: Decimal | None = None, merchant: str | None = None) -> PurchaseProposal:
-    """Change transaction details after approval was requested/granted: invalidates approvals and forces re-evaluation."""
+def amend(db: Session, p: PurchaseProposal, *, user_id: str) -> PurchaseProposal:
+    """Re-price from the CATALOG after approval was requested/granted: invalidates approvals and forces re-evaluation."""
     if p.state not in (S.PENDING_APPROVAL.value, S.AUTHORIZED.value):
         raise ServiceError(409, "invalid_state", f"Cannot amend a proposal in state {p.state}.")
     budgets.lock_user_budget(db, user_id)     # an amended amount may raise the reserved total: re-check under the per-user lock
@@ -221,10 +222,11 @@ def amend(db: Session, p: PurchaseProposal, *, user_id: str, amount: Decimal | N
     risk_before = {"score": p.risk.score, "level": p.risk.level, "score_basis": provenance.basis_of(p.risk),
                    "advisory_points_on_file": provenance.advisory_points_on_file(p.risk),
                    "advisory_points_max_included": provenance.advisory_points_max_included(p.risk)} if p.risk else None
-    if amount is not None:
-        p.amount = amount
-    if merchant is not None:
-        p.merchant = merchant
+    product = db.get(Product, p.product_id, populate_existing=True)
+    if product is None or product.availability == "out_of_stock":
+        raise ServiceError(409, "product_unavailable", "This product is no longer available in the catalog.")
+    p.amount, p.currency, p.merchant = product.price, product.currency, product.merchant
+    p.category, p.product_name = product.category, product.name
     approvals.invalidate_open(db, p, "transaction details amended", f"user:{user_id}")
     sm.transition(db, p, S.EVALUATED, actor=f"user:{user_id}", reason="details amended; re-evaluation required")
     audit.record(db, action="proposal.amended", actor=f"user:{user_id}", user_id=user_id, proposal_id=p.id,
@@ -249,13 +251,16 @@ CANCELLABLE = (S.PENDING_APPROVAL.value, S.AUTHORIZED.value, S.PAYPAL_ORDER_CREA
 def cancel(db: Session, p: PurchaseProposal, *, user_id: str) -> PurchaseProposal:
     """User cancels a proposal that has not been paid. Frees its reserved budget; any open approval is invalidated and any PayPal
     order can no longer be captured (capture requires state AUTHORIZED/PAYPAL_ORDER_CREATED)."""
+    po = None
+    if p.state == S.PAYPAL_ORDER_CREATED.value:  # a capture may be running: decide under the proposal lock
+        p, po = pay_state.lock_proposal(db, p.id)
     if p.state not in CANCELLABLE:
         raise ServiceError(409, "invalid_state", f"A proposal in state {p.state} cannot be cancelled.")
-    from app.models import PaymentOrder
+    if po and po.status in pay_state.IN_FLIGHT:
+        raise ServiceError(409, "payment_in_flight", "A payment for this purchase is being processed, so it cannot be cancelled.")
     approvals.invalidate_open(db, p, "proposal cancelled by user", f"user:{user_id}")
-    po = db.scalars(select(PaymentOrder).where(PaymentOrder.proposal_id == p.id)).first()
-    if po and po.status in ("CREATED", "CAPTURING"):
-        po.status = "CANCELLED"
+    if po and po.status == "CREATED":
+        pay_state.set_status(db, po, "CANCELLED", actor=f"user:{user_id}", reason="proposal cancelled by user")
     sm.transition(db, p, S.CANCELLED, actor=f"user:{user_id}", reason="cancelled by user")
     audit.record(db, action="proposal.cancelled", actor=f"user:{user_id}", user_id=user_id, proposal_id=p.id,
                  details={"amount": str(p.amount), "currency": p.currency, "had_payment_order": bool(po)})
@@ -336,8 +341,10 @@ def budget_status(db: Session, user_id: str) -> dict:
     for r in rows:
         ap = db.scalars(select(Approval).where(Approval.proposal_id == r.id, Approval.status.in_([ApprovalStatus.APPROVED.value, ApprovalStatus.PENDING.value]))
                         .order_by(Approval.created_at.desc())).first()
+        po = pay_state.order_for(db, r.id)
+        in_flight = bool(po and po.status in pay_state.IN_FLIGHT)
         items.append({"proposal_id": r.id, "product_name": r.product_name, "merchant": r.merchant, "amount": str(r.amount), "currency": r.currency,
-                      "state": r.state, "cancellable": r.state in CANCELLABLE, "created_at": r.created_at,
+                      "state": r.state, "cancellable": r.state in CANCELLABLE and not in_flight, "created_at": r.created_at,
                       "holds_budget_as": "reserved" if r.state in budgets.RESERVING else "spent",
                       "authorization_expires_at": ap.expires_at if ap and r.state != S.CAPTURED.value else None})
     return {"policy_active": policy is not None, "currency": cur, "max_budget": str(policy.max_budget) if policy else None,

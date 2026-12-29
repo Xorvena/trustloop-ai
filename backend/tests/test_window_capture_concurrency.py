@@ -17,7 +17,7 @@ from sqlalchemy import select
 from app.database.session import engine
 from app.models import PurchaseProposal, utcnow
 from app.services import budget as budgets
-from tests.conftest import make_user
+from tests.conftest import make_user, reprice
 
 D = Decimal
 ON_POSTGRES = engine.dialect.name == "postgresql"
@@ -156,7 +156,8 @@ def test_capture_vs_concurrent_amendment_cannot_exceed_the_window(ctx, fake_pp, 
     assert c["state"] == "AUTHORIZED"
     a, order_id = old_reservation(ctx, window)
     set_limit(ctx, window, AMEND_LIMIT)
-    r = race(ctx, monkeypatch, a["id"], order_id, lambda: ctx.c.post(f"/api/proposals/{c['id']}/amend", headers=ctx.h, json={"amount": AMENDED}))
+    reprice("KB-MECH", AMENDED)
+    r = race(ctx, monkeypatch, a["id"], order_id, lambda: ctx.c.post(f"/api/proposals/{c['id']}/amend", headers=ctx.h))
     assert r.status_code == 200
     assert r.json()["state"] == "BLOCKED"                                       # 31,990 (A) + 7,000 > 38,500
     key = window.split("_")[0]

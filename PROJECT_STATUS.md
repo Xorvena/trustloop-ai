@@ -2,7 +2,19 @@
 
 _Built in a sandbox with no Gemini key, PayPal credentials, Supabase, browser, or internet access to Google/PayPal/DummyJSON (PostgreSQL 16.2 ran as an embedded server for migration and test runs). Nothing was pushed._
 
-## Phase 2: governance and financial safety (this patch)
+## Phase 3, Milestone 1: payment state integrity
+
+Base: `e7681af`. No migration. Verified only against the in-memory fake PayPal; **not** against the PayPal sandbox or Supabase.
+
+- A capture whose outcome is not proven is `UNKNOWN`, not `FAILED`. Cancel and authorization expiry cannot touch a proposal while its order is `CAPTURING`, `UNKNOWN` or `MISMATCH`.
+- Recovery: capture retry, completed/denied webhook, `POST /api/payments/reconcile`, and an in-process sweeper. Recording happens in one place, under the proposal lock.
+- A verified capture is recorded even on a `CANCELLED`, `EXPIRED` or `FAILED` proposal (audit `payment.late_capture_recorded`), and counts as spent in the window in which it is recorded.
+- A capture that does not match our records is `MISMATCH`: budget held, no transaction, no retry. Expected and observed values are in the `payment.mismatch` audit entry.
+- `amend` accepts no client values.
+
+Open limitations: there is no tool to resolve a `MISMATCH`; an order PayPal can no longer return stays `UNKNOWN`; rows already `FAILED` or `CANCELLED` are only re-checked through the reconcile endpoint or a new webhook event; refund/reversal events are still matched incorrectly (Milestone 2); the Transactions list shows an unresolved payment as "Not paid yet".
+
+## Phase 2: governance and financial safety
 
 Base: `100e7e19fd904b646eaf7afda611f6424f77173b` (Phase 1 merged, plus the approval e-mail notifications). Classification: **C** = complete and tested, **U** = implemented, externally unverified, **P** = partial, **N** = not implemented / deferred. Gemini and PayPal are mocked or fake in every test below.
 

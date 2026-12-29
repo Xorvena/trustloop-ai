@@ -10,7 +10,7 @@ import { api, ApiError } from "@/lib/api";
 import { formatDate, formatMoney } from "@/lib/utils";
 import type { AuditEntry, Proposal, TxRow } from "@/types";
 
-interface Detail extends TxRow { proposal: Proposal; receipt: Record<string, string> | null; audit: AuditEntry[] }
+interface Detail extends TxRow { proposal: Proposal; receipt: Record<string, string> | null; audit: AuditEntry[]; payment_order?: { paypal_order_id: string; status: string } | null }
 const sel = "rounded-lg border border-navy-600 bg-navy-900 px-3 py-2 text-sm";
 
 function DetailView({ id, onChanged }: { id: string; onChanged: () => void }) {
@@ -24,16 +24,28 @@ function DetailView({ id, onChanged }: { id: string; onChanged: () => void }) {
     try { await api(`/api/proposals/${id}/cancel`, { method: "POST" }); toast("ok", "Proposal cancelled."); setConfirmCancel(false); done(); }
     catch (e) { toast("err", e instanceof ApiError ? e.message : "Could not cancel"); setConfirmCancel(false); } finally { setCancelling(false); }
   }
+  async function checkPayment(orderId: string) {
+    try {
+      const r = await api<{ payment_status: string }>("/api/payments/reconcile", { method: "POST", body: { paypal_order_id: orderId } });
+      toast("ok", r.payment_status === "PENDING" ? "Still waiting for PayPal to confirm." : `Payment status: ${r.payment_status}`);
+    } catch (e) { toast("err", e instanceof ApiError ? e.message : "Could not check the payment"); }
+    done();
+  }
   if (loading && !data) return <SkeletonRows n={3} />;
   if (error || !data) return <ErrorState message={error ?? "Not found"} onRetry={reload} />;
   const p = data.proposal;
+  const order = data.payment_order;
+  const inFlight = !!order && ["CAPTURING", "UNKNOWN", "MISMATCH"].includes(order.status);  // money may have moved: no pay, no cancel
   return (
     <div className="space-y-4 text-sm">
       <div className="flex items-center justify-between"><div><p className="font-medium text-strong">{data.product_name}</p><p className="text-slate-500">{data.merchant} · {formatMoney(data.amount, data.currency)}</p></div><StatusBadge value={data.state} /></div>
       {p.governance ? <GovernancePanel g={p.governance} currency={data.currency} />
         : <><PolicyChecks checks={p.decision_explanation.checks} /><RiskSummary risk={p.risk} /></>}
-      {(data.state === "AUTHORIZED" || data.state === "PAYPAL_ORDER_CREATED") && <PayPalCheckout proposalId={data.id} onDone={done} />}
-      {["PENDING_APPROVAL", "AUTHORIZED", "PAYPAL_ORDER_CREATED"].includes(data.state) && (
+      {inFlight && order && (order.status === "MISMATCH"
+        ? <p className="rounded-lg bg-amber-500/10 p-3 text-xs text-slate-300">PayPal’s record does not match this purchase. It is held for manual review; do not pay again.</p>
+        : <div><p className="mb-2 text-xs text-slate-400">Payment is being confirmed with PayPal. Do not pay again.</p><Button variant="outline" onClick={() => checkPayment(order.paypal_order_id)}>Check payment status</Button></div>)}
+      {!inFlight && (data.state === "AUTHORIZED" || data.state === "PAYPAL_ORDER_CREATED") && <PayPalCheckout proposalId={data.id} onDone={done} />}
+      {!inFlight && ["PENDING_APPROVAL", "AUTHORIZED", "PAYPAL_ORDER_CREATED"].includes(data.state) && (
         <div><Button variant="danger" onClick={() => setConfirmCancel(true)}>Cancel this proposal</Button><p className="mt-1 text-xs text-slate-500">Unpaid. Cancelling frees its budget and makes it impossible to pay.</p></div>)}
       <ConfirmDialog open={confirmCancel} danger busy={cancelling} title="Cancel this proposal?" confirmLabel="Cancel proposal" onConfirm={cancel} onClose={() => setConfirmCancel(false)}
         body={<>This cannot be undone. A cancelled proposal can never be paid, even if a PayPal order exists.</>} />

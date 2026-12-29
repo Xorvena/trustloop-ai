@@ -6,7 +6,7 @@ import { api, ApiError } from "@/lib/api";
 interface PayPalConfig { client_id: string | null; currency: string; configured: boolean; inr_rate: string; environment: string; disable_funding?: string }
 interface PayPalButtons { render: (el: HTMLElement) => Promise<void>; close: () => void }
 interface PayPalSdk { Buttons: (o: {
-  createOrder: () => Promise<string>; onApprove: (d: { orderID: string }) => Promise<void>;
+  createOrder: () => Promise<string>; onApprove: (d: { orderID: string }, actions?: { restart: () => unknown }) => Promise<void>;
   onError: (e: unknown) => void; onCancel: () => void; style?: Record<string, string | boolean>;
 }) => PayPalButtons }
 declare global { interface Window { paypal?: PayPalSdk } }
@@ -31,11 +31,15 @@ export function PayPalCheckout({ proposalId, onDone }: { proposalId: string; onD
       buttons = window.paypal.Buttons({
         style: { layout: "vertical", shape: "rect", label: "pay", tagline: false },
         createOrder: async () => (await api<{ paypal_order_id: string }>("/api/payments/create-order", { method: "POST", body: { proposal_id: proposalId } })).paypal_order_id,
-        onApprove: async (d) => {
+        onApprove: async (d, actions) => {
           try {
-            const r = await api<{ already_captured: boolean }>("/api/payments/capture", { method: "POST", body: { paypal_order_id: d.orderID } });
-            toast("ok", r.already_captured ? "Payment was already captured." : "Payment captured and verified by the backend.");
-          } catch (e) { toast("err", e instanceof ApiError ? e.message : "Capture failed"); }
+            const r = await api<{ already_captured: boolean; payment_status?: string }>("/api/payments/capture", { method: "POST", body: { paypal_order_id: d.orderID } });
+            if (r.payment_status === "PENDING") toast("err", "Payment is not confirmed yet. Do not pay again; check Transactions shortly.");
+            else toast("ok", r.already_captured ? "Payment was already captured." : "Payment captured and verified by the backend.");
+          } catch (e) {
+            toast("err", e instanceof ApiError ? e.message : "Capture failed");
+            if (e instanceof ApiError && e.status === 402 && actions) { await actions.restart(); return; }  // buyer picks another funding source
+          }
           doneRef.current();
         },
         onCancel: () => toast("err", "Checkout cancelled. No payment was made."),

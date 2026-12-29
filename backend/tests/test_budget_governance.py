@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.database.session import SessionLocal
 from app.models import AuditLog, Transaction, PurchaseProposal, utcnow
-from tests.conftest import expire_approvals, make_user
+from tests.conftest import expire_approvals, make_user, reprice
 
 D = Decimal
 
@@ -87,16 +87,16 @@ def test_reservation_is_released_when_proposal_is_rejected_cancelled_or_expires(
     assert D(budget(ctx)["reserved"]) == D("52990")                # only the new proposal holds budget
 
 
-def test_reservation_is_released_when_payment_fails(ctx, fake_pp):
+def test_reservation_is_kept_when_the_capture_response_mismatches(ctx, fake_pp):
     p = ctx.propose("laptop", "LT-LITE13").json()
     ctx.approve(p["id"])
     o = ctx.c.post("/api/payments/create-order", headers=ctx.h, json={"proposal_id": p["id"]}).json()
     assert D(budget(ctx)["reserved"]) == D("31990")
-    fake_pp.tamper_amount = True                                  # PayPal response fails our verification => FAILED
+    fake_pp.tamper_amount = True                                  # PayPal response fails our verification => held for review
     r = ctx.c.post("/api/payments/capture", headers=ctx.h, json={"paypal_order_id": o["paypal_order_id"]})
-    assert r.status_code == 502 and state(ctx, p) == "FAILED"
+    assert r.status_code == 502 and state(ctx, p) == "PAYPAL_ORDER_CREATED"
     bs = budget(ctx)
-    assert (D(bs["reserved"]), D(bs["spent"]), D(bs["committed"])) == (0, 0, 0)
+    assert (D(bs["reserved"]), D(bs["spent"]), D(bs["committed"])) == (D("31990"), 0, D("31990"))
 
 
 def test_blocked_proposals_hold_nothing(ctx):
@@ -269,7 +269,9 @@ def test_concurrent_amendments_cannot_jointly_exceed_the_budget(ctx):
     a = ctx.propose("laptop", "HP-WAVE").json()
     b = ctx.propose("laptop", "KB-MECH").json()
     assert a["state"] == b["state"] == "AUTHORIZED"
-    rs = run_threads(2, lambda i: ctx.c.post(f"/api/proposals/{(a, b)[i]['id']}/amend", headers=ctx.h, json={"amount": "40000"}))
+    reprice("HP-WAVE", "40000")
+    reprice("KB-MECH", "40000")
+    rs = run_threads(2, lambda i: ctx.c.post(f"/api/proposals/{(a, b)[i]['id']}/amend", headers=ctx.h))
     assert all(r.status_code == 200 for r in rs), [r.text for r in rs]
     assert sorted(r.json()["state"] for r in rs) == ["BLOCKED", "PENDING_APPROVAL"]
     assert D(budget(ctx)["reserved"]) <= D("75000")

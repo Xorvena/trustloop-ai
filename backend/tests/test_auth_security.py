@@ -286,7 +286,7 @@ def test_other_users_cannot_read_or_change_my_resources(client, ctx, fake_pp):
     assert client.patch(f"/api/policies/{policy_id}", headers=other, json={"max_budget": "1.00"}).status_code == 404
     assert client.get(f"/api/evaluations/{p['id']}", headers=other).status_code == 404
     assert client.post("/api/evaluations", headers=other, json={"proposal_id": p["id"]}).status_code == 404
-    assert client.post(f"/api/proposals/{p['id']}/amend", headers=other, json={"amount": "1.00"}).status_code == 404
+    assert client.post(f"/api/proposals/{p['id']}/amend", headers=other).status_code == 404
     assert client.post(f"/api/proposals/{p['id']}/cancel", headers=other).status_code == 404
     assert client.post("/api/payments/capture", headers=other, json={"paypal_order_id": "ORDER0001"}).status_code == 404
 

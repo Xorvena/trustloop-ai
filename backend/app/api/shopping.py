@@ -98,9 +98,9 @@ def get_proposal(pid: str, user: User = Depends(current_user), db: Session = Dep
 
 
 @router.post("/proposals/{pid}/amend", response_model=ProposalOut)
-def amend_proposal(pid: str, body: ProposalAmend, background: BackgroundTasks, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    """Changes transaction details after approval was requested; previous approval becomes INVALIDATED."""
-    p = svc.amend(db, _own(db, user, pid), user_id=user.id, amount=body.amount, merchant=body.merchant)
+def amend_proposal(pid: str, background: BackgroundTasks, body: ProposalAmend | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Re-reads price and merchant from the catalog; the previous approval becomes INVALIDATED and a new one is required."""
+    p = svc.amend(db, _own(db, user, pid), user_id=user.id)
     mailer.queue_approval_email(background, db, p, amended=True)  # a fresh human approval is required again
     return proposal_out(p, svc.governance_snapshot(db, p))
  

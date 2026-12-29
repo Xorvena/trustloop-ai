@@ -5,6 +5,7 @@ from sqlalchemy import select
 from app.database.session import SessionLocal
 from app.models import AuditLog
 from app.notifications import mailer
+from tests.conftest import reprice
 
 
 @pytest.fixture
@@ -66,7 +67,8 @@ def test_not_configured_is_a_silent_noop(ctx, monkeypatch):
 def test_amend_sends_a_fresh_email(ctx, outbox):
     p = ctx.propose("laptop", "LT-LITE13").json()
     assert len(outbox) == 1
-    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={"amount": "30000.00"})
+    reprice("LT-LITE13", "30000")
+    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h)
     assert r.status_code == 200 and r.json()["state"] == "PENDING_APPROVAL"
     assert len(outbox) == 2 and "again" in outbox[1].get_body(("plain",)).get_content()
 
