@@ -458,42 +458,170 @@ def _record_capture(db: Session, p: PurchaseProposal, po: PaymentOrder, order: d
     return _receipt_view(t, False)
 
 
+# A later state never goes back to an earlier one, whatever order the events arrive in.
+STATUS_RANK = {"COMPLETED": 0, "PARTIALLY_REFUNDED": 1, "REFUNDED": 2, "REVERSED": 3}
+
+
+def _event_capture_id(resource: dict) -> str | None:
+    """A refund event's resource is the REFUND; its capture is the "up" link. Otherwise the resource is the capture itself."""
+    for link in resource.get("links") or []:
+        href = str(link.get("href", ""))
+        if link.get("rel") == "up" and "/captures/" in href:
+            return href.rstrip("/").rsplit("/", 1)[1]
+    return resource.get("id")
+
+
+def _apply_money_returned(db: Session, etype: str, capture_id: str, event_id: str) -> None:
+    t = db.scalars(select(Transaction).where(Transaction.paypal_capture_id == capture_id)).first()
+    if t is None:  # not recorded yet: do not consume the event, so PayPal delivers it again
+        raise ServiceError(503, "transaction_not_recorded", "No transaction for this capture yet; please redeliver.")
+    proposal_id = t.proposal_id
+    if etype == "PAYMENT.CAPTURE.REVERSED":
+        new = "REVERSED"
+    else:  # full or partial? PayPal's capture is the evidence, not the event body
+        db.commit()  # hold nothing while calling PayPal
+        try:
+            new = paypal.get_client().get_capture(capture_id).get("status")
+        except Exception as exc:
+            raise ServiceError(503, "lookup_failed", "PayPal could not be queried; please redeliver.") from exc
+        if new not in ("PARTIALLY_REFUNDED", "REFUNDED"):
+            raise ServiceError(503, "refund_not_visible", "The refund is not visible yet; please redeliver.")
+    lock_proposal(db, proposal_id)
+    t = db.scalars(select(Transaction).where(Transaction.proposal_id == proposal_id)
+                   .execution_options(populate_existing=True)).one()
+    if STATUS_RANK[new] > STATUS_RANK.get(t.payment_status, 0):
+        t.payment_status = new
+        audit.record(db, action="transaction.payment_status_changed", actor="paypal_webhook", user_id=t.user_id,
+                     proposal_id=proposal_id, details={"event_id": event_id, "payment_status": new})
+
+
 def handle_webhook(db: Session, headers: dict, event: dict) -> dict:
+    # 1. Verify PayPal webhook signature.
     if not paypal.get_client().verify_webhook(headers, event):
-        audit.record(db, action="webhook.rejected", actor="paypal_webhook", details={"reason": "signature verification failed"})
-        db.commit()
-        raise ServiceError(400, "invalid_signature", "Webhook signature verification failed.")
-    eid, etype = event.get("id", ""), event.get("event_type", "")
+        audit.record(
+            db,
+            action="webhook.rejected",
+            actor="paypal_webhook",
+            details={"reason": "signature verification failed"},
+        )
+        db.commit() 
+
+        raise ServiceError(
+            400,
+            "invalid_signature",
+            "Webhook signature verification failed.",
+        )
+
+    # 2. Extract event information.
+    eid = event.get("id", "")
+    etype = event.get("event_type", "")
+
+    # 3. Ignore events that have already been processed.
     if db.get(WebhookEvent, eid):
         return {"status": "duplicate_ignored"}
+
     res = event.get("resource", {})
-    order_id = (res.get("supplementary_data", {}).get("related_ids", {}) or {}).get("order_id")
+
+    order_id = (
+        res.get("supplementary_data", {})
+        .get("related_ids", {})
+        .get("order_id")
+    )
+
     status = "processed"
-    # Capture events only trigger a lookup: PayPal's order is the evidence, and a recorded capture is never overwritten by them.
-    if etype in ("PAYMENT.CAPTURE.COMPLETED", "PAYMENT.CAPTURE.DENIED") and order_id:
-        po = db.scalars(select(PaymentOrder).where(PaymentOrder.paypal_order_id == order_id)).first()
+
+    # 4. Handle completed and denied capture events.
+    if (
+        etype in (
+            "PAYMENT.CAPTURE.COMPLETED",
+            "PAYMENT.CAPTURE.DENIED",
+        )
+        and order_id
+    ):
+        po = db.scalars(
+            select(PaymentOrder).where(
+                PaymentOrder.paypal_order_id == order_id
+            )
+        ).first()
+
         if po and not _transaction(db, po.proposal_id):
             try:
-                reconcile(db, po, actor="paypal_webhook", strict=True)
+                reconcile(
+                    db,
+                    po,
+                    actor="paypal_webhook",
+                    strict=True,
+                )
+
             except ServiceError as exc:
                 if exc.code == "lookup_failed":
-                    raise  # event NOT stored, so PayPal's redelivery is processed
+                    # Do not record this event.
+                    # PayPal should redeliver it.
+                    raise
+
             if _transaction(db, po.proposal_id):
                 status = "reconciled"
-            elif etype == "PAYMENT.CAPTURE.COMPLETED" and order_for(db, po.proposal_id).status != "MISMATCH":
-                db.commit()  # PayPal's lookup is behind its event: keep the event unprocessed so it is delivered again
-                raise ServiceError(503, "capture_not_visible", "The capture is not visible yet; please redeliver.")
-    elif etype in ("PAYMENT.CAPTURE.REFUNDED", "PAYMENT.CAPTURE.REVERSED") and res.get("id"):
-        t = db.scalars(select(Transaction).where(Transaction.paypal_capture_id == res["id"])).first()
-        if t:
-            t.payment_status = etype.rsplit(".", 1)[1]
-            audit.record(db, action="transaction.payment_status_changed", actor="paypal_webhook", user_id=t.user_id,
-                         proposal_id=t.proposal_id, details={"event_id": eid, "payment_status": t.payment_status})
+
+            elif (
+                etype == "PAYMENT.CAPTURE.COMPLETED"
+                and order_for(db, po.proposal_id).status != "MISMATCH"
+            ):
+                # PayPal's lookup may not show the capture yet.
+                # Leave the event unprocessed for redelivery.
+                db.commit()
+
+                raise ServiceError(
+                    503,
+                    "capture_not_visible",
+                    "The capture is not visible yet; please redeliver.",
+                )
+
+    # 5. Handle refund and reversal events.
+    elif etype in (
+        "PAYMENT.CAPTURE.REFUNDED",
+        "PAYMENT.CAPTURE.REVERSED",
+    ):
+        capture_id = _event_capture_id(res)
+
+        if not capture_id:
+            raise ServiceError(
+                503,
+                "capture_id_missing",
+                "The capture ID could not be identified; please redeliver.",
+            )
+
+        _apply_money_returned(
+            db,
+            etype,
+            capture_id,
+            eid,
+        )
+
+    # 6. Record the webhook event and audit log.
     try:
-        db.add(WebhookEvent(id=eid, event_type=etype))
-        audit.record(db, action="webhook.received", actor="paypal_webhook", details={"event_id": eid, "event_type": etype, "order_id": order_id})
+        db.add(
+            WebhookEvent(
+                id=eid,
+                event_type=etype,
+            )
+        )
+
+        audit.record(
+            db,
+            action="webhook.received",
+            actor="paypal_webhook",
+            details={
+                "event_id": eid,
+                "event_type": etype,
+                "order_id": order_id,
+            },
+        )
+
         db.commit()
+
     except IntegrityError:
+        # Another request may have processed this event concurrently.
         db.rollback()
         return {"status": "duplicate_ignored"}
+
     return {"status": status}

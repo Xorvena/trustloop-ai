@@ -67,6 +67,11 @@ class FakePayPal:
         return {"id": order_id, "status": "COMPLETED", "purchase_units": [{"reference_id": o["reference_id"], "payments": {"captures": [
             {"id": f"CAP{order_id}", "status": "COMPLETED", "amount": {"value": f"{value:.2f}", "currency_code": o["currency"]}}]}}]}
 
+    refund_status = "REFUNDED"  
+
+    def get_capture(self, capture_id):
+        return {"id": capture_id, "status": self.refund_status}
+
     def verify_webhook(self, headers, event):
         return self.webhook_ok
 
