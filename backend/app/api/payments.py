@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -26,8 +26,20 @@ def create_order(body: CreateOrderIn, user: User = Depends(current_user), db: Se
 
 
 @router.post("/capture", dependencies=[Depends(rate_limit("pay", 20))])
-def capture(body: CaptureIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return service.capture(db, user.id, body.paypal_order_id)
+def capture(body: CaptureIn, response: Response, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return _with_status(response, service.capture(db, user.id, body.paypal_order_id))
+
+
+@router.post("/reconcile", dependencies=[Depends(rate_limit("pay", 20))])
+def reconcile(body: CaptureIn, response: Response, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Asks PayPal what happened to this order and records it. Never initiates a capture."""
+    return _with_status(response, service.reconcile_for_user(db, user.id, body.paypal_order_id))
+
+
+def _with_status(response: Response, result: dict) -> dict:
+    if result.get("payment_status") == "PENDING":
+        response.status_code = 202
+    return result
 
 
 @router.post("/webhook")

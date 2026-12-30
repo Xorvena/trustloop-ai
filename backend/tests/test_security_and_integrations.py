@@ -56,7 +56,7 @@ def test_capture_amount_mismatch_is_not_marked_success(ctx, fake_pp):
     fake_pp.tamper_amount = True
     r = ctx.c.post("/api/payments/capture", headers=ctx.h, json={"paypal_order_id": order.json()["paypal_order_id"]})
     assert r.status_code == 502 and r.json()["error"] == "verification_failed"
-    assert ctx.c.get(f"/api/proposals/{p['id']}", headers=ctx.h).json()["state"] == "FAILED"
+    assert ctx.c.get(f"/api/proposals/{p['id']}", headers=ctx.h).json()["state"] == "PAYPAL_ORDER_CREATED"  # held for review
     with SessionLocal() as db:
         assert db.scalars(select(Transaction)).all() == []
 
@@ -163,6 +163,7 @@ def test_webhook_rejects_unverified_and_dedupes(ctx, fake_pp):
     with SessionLocal() as db:
         assert db.scalars(select(Transaction)).all() == []  # unverified event changed nothing
     fake_pp.webhook_ok = True
+    fake_pp.capture_order(oid, "x")  # PayPal took the money; the browser never heard back
     r = ctx.c.post("/api/payments/webhook", json=cap_event)
     assert r.status_code == 200 and r.json()["status"] == "reconciled"  # browser never called capture; webhook reconciled it
     assert ctx.c.post("/api/payments/webhook", json=cap_event).json()["status"] == "duplicate_ignored"

@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from app.database.session import SessionLocal
 from app.models import AuditLog, Approval, PurchaseProposal, Transaction
-from tests.conftest import expire_approvals, make_user
+from tests.conftest import expire_approvals, make_user, reprice
 
 
 def checks(p):
@@ -71,7 +71,8 @@ def test_s7b_expired_before_decision(ctx):
 def test_s8_amount_change_invalidates_approval_via_amend(ctx, fake_pp):
     p = ctx.propose("laptop", "LT-LITE13").json()
     assert ctx.approve(p["id"]).status_code == 200
-    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={"amount": "40000.00"})
+    reprice("LT-LITE13", "40000")
+    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h)
     assert r.status_code == 200 and r.json()["state"] == "PENDING_APPROVAL"
     pay = ctx.c.post("/api/payments/create-order", headers=ctx.h, json={"proposal_id": p["id"]})
     assert pay.status_code == 409  # old approval gone, new one not yet granted

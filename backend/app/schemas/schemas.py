@@ -225,8 +225,8 @@ class ProposalCreate(BaseModel):
 
 
 class ProposalAmend(BaseModel):
-    amount: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
-    merchant: str | None = Field(default=None, max_length=160)
+    """No fields: an amended proposal is re-priced from the catalog. Client-supplied amounts or merchants are rejected (422)."""
+    model_config = ConfigDict(extra="forbid")
 
 
 class EvaluationCreate(BaseModel):

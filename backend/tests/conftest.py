@@ -15,6 +15,7 @@ os.environ["PRODUCT_PROVIDERS"] = "curated"   # tests never call external provid
 os.environ["PAYPAL_CLIENT_ID"] = ""
 os.environ["PAYPAL_CLIENT_SECRET"] = ""
 os.environ["PAYPAL_WEBHOOK_ID"] = ""
+os.environ["PAYMENT_SWEEPER_ENABLED"] = "false"   # tests drive the sweeper explicitly
 
 import itertools  # noqa: E402
 from datetime import timedelta  # noqa: E402
@@ -51,6 +52,16 @@ class FakePayPal:
         self.capture_calls += 1
         if self.decline:
             raise paypal.PayPalError(422, {"details": [{"issue": "INSTRUMENT_DECLINED"}]})
+        self.orders[order_id]["captured"] = True
+        return self._captured_view(order_id)
+
+    def get_order(self, order_id):
+        o = self.orders[order_id]
+        if o.get("captured"):
+            return self._captured_view(order_id)
+        return {"id": order_id, "status": "APPROVED", "purchase_units": [{"reference_id": o["reference_id"]}]}
+
+    def _captured_view(self, order_id):
         o = self.orders[order_id]
         value = o["amount"] + (Decimal("1.00") if self.tamper_amount else 0)
         return {"id": order_id, "status": "COMPLETED", "purchase_units": [{"reference_id": o["reference_id"], "payments": {"captures": [
@@ -110,6 +121,15 @@ def ctx(client):
     codes = seeded["agents"]
     prods = {p["sku"]: p["id"] for p in client.get("/api/products", headers=h).json()}
     return Ctx(client, h, {"laptop": codes[0], "furniture": codes[1], "inactive": codes[2]}, prods)
+
+
+def reprice(sku: str, price: str):
+    """Change a catalog price (the only way an amended proposal can get a new amount)."""
+    from app.models import Product
+    from sqlalchemy import select
+    with SessionLocal() as db:
+        db.scalars(select(Product).where(Product.sku == sku)).one().price = Decimal(price)
+        db.commit()
 
 
 def expire_approvals(proposal_id: str):

@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -13,6 +15,7 @@ from app.core.config import get_settings
 from app.core.errors import ServiceError
 from app.core.security import current_user, rate_limit
 from app.models import User
+from app.payments import sweeper
 from app.database.session import Base, SessionLocal, engine
 from app.services.state_machine import InvalidTransition
 
@@ -29,7 +32,16 @@ async def lifespan(_: FastAPI):
             seed_catalog(db)
         except Exception:  # tables may not exist yet if migrations were not run
             log.warning("Catalog seed skipped: run `alembic upgrade head` first.")
-    yield
+    s, stop = get_settings(), threading.Event()
+    task = None
+    if s.payment_sweeper_enabled and s.paypal_client_id and s.paypal_client_secret:
+        task = asyncio.create_task(sweeper.run(stop))
+    try:
+        yield
+    finally:
+        if task:
+            stop.set()  # lets the order being checked finish, then exits
+            await task
 
 
 def create_app() -> FastAPI:

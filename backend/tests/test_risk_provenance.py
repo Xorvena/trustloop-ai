@@ -10,6 +10,7 @@ from app.database.session import SessionLocal
 from app.models import AuditLog, RiskAssessment
 from app.risk import provenance
 from app.schemas.schemas import RiskOut
+from tests.conftest import reprice
 from tests.test_budget_governance import pay
 
 PHASE1_AI = [{"code": "pressure wording", "severity": "high", "detail": "Urgent wording in the request", "points": 8, "source": "gemini_advisory"},
@@ -129,7 +130,8 @@ def test_normal_use_of_a_legacy_proposal_never_rewrites_its_assessment_or_decisi
 def test_amending_recomputes_explicitly_and_audits_what_it_replaced(ctx):
     p = ctx.propose("laptop", "LT-LITE13").json()
     make_phase1_style(p["id"], score=28)
-    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={"amount": "30000"})
+    reprice("LT-LITE13", "30000")
+    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h)
     assert r.status_code == 200
     assert stored(p["id"])["score_basis"] == "deterministic" and r.json()["risk"]["score_basis"] == "deterministic"
     with SessionLocal() as db:
@@ -183,7 +185,8 @@ def test_legacy_assessment_with_more_than_15_raw_points_is_reported_honestly_on_
 def test_amend_audit_records_both_numbers_for_a_legacy_assessment_with_more_than_15_raw_points(ctx):
     p = ctx.propose("laptop", "LT-LITE13").json()
     make_phase1_style(p["id"], score=30, ai=remarks(8, 8, 8))
-    assert ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={"amount": "30000"}).status_code == 200
+    reprice("LT-LITE13", "30000")
+    assert ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h).status_code == 200
     with SessionLocal() as db:
         ev = db.scalars(select(AuditLog).where(AuditLog.proposal_id == p["id"], AuditLog.action == "proposal.amended")).one()
     assert ev.details["risk_before"] == {"score": 30, "level": "medium", "score_basis": "legacy", "advisory_points_on_file": 24, "advisory_points_max_included": 15}

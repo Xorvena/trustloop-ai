@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.audit import service as audit
 from app.core.errors import ServiceError
 from app.models import Approval, ApprovalStatus, ProposalState as S, PurchaseProposal, as_utc, utcnow
+from app.payments import state as pay_state
 from app.services import state_machine as sm
 
 
@@ -76,9 +77,14 @@ def expire_stale(db: Session, user_id: str) -> int:
             n += 1
     # An authorization that expired before payment must stop reserving budget (otherwise an unpaid purchase blocks every later
     # purchase forever). Covers auto-approved and human-approved authorizations; payment is rejected for these anyway.
-    for a in db.scalars(select(Approval).where(Approval.user_id == user_id, Approval.status == ApprovalStatus.APPROVED.value)):
+    # Rows are locked in proposal order so two sweeps cannot deadlock. A capture in flight is never expired: money may have moved.
+    for a in db.scalars(select(Approval).where(Approval.user_id == user_id, Approval.status == ApprovalStatus.APPROVED.value)
+                        .order_by(Approval.proposal_id)):
         if is_expired(a) and a.proposal.state in (S.AUTHORIZED.value, S.PAYPAL_ORDER_CREATED.value):
-            sm.transition(db, a.proposal, S.EXPIRED, actor="system", reason="authorization expired before payment")
+            p, po = pay_state.lock_proposal(db, a.proposal_id)
+            if p.state not in (S.AUTHORIZED.value, S.PAYPAL_ORDER_CREATED.value) or (po and po.status in pay_state.IN_FLIGHT):
+                continue
+            sm.transition(db, p, S.EXPIRED, actor="system", reason="authorization expired before payment")
             audit.record(db, action="authorization.expired", actor="system", user_id=user_id, proposal_id=a.proposal_id,
                          details={"approval_id": a.id, "note": "unpaid authorization no longer reserves budget"})
             n += 1

@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     paypal_currency: str = "USD"
     inr_per_unit_paypal_currency: Decimal = Decimal("83.00")  # demo rate, NOT live FX
 
+    # Recovery of captures whose outcome is not known yet (see app/payments/sweeper.py).
+    payment_sweeper_enabled: bool = True
+    payment_sweeper_interval_seconds: float = 60.0
+    payment_capture_grace_seconds: float = 120.0  # how long a capture may still be in progress; keep well above the PayPal timeout
+
     # Product sources. "curated" = built-in demo catalog; "dummyjson" = free demo API with real product photos (not a real retailer).
     product_providers: str = "curated,dummyjson"
     dummyjson_base_url: str = "https://dummyjson.com"

@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.database.session import SessionLocal
 from app.models import Approval, AuditLog, Policy, PurchaseProposal, utcnow
-from tests.conftest import expire_approvals, make_user
+from tests.conftest import expire_approvals, make_user, reprice
 
 D = Decimal
 
@@ -140,7 +140,8 @@ def test_payment_refuses_an_authorization_that_expired_even_if_nobody_swept_it(c
 def test_amendment_invalidates_the_old_approval(ctx):
     p = ctx.propose("laptop", "LT-LITE13").json()
     old = pending_approval(ctx, p)
-    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={"amount": "30000"})
+    reprice("LT-LITE13", "30000")
+    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h)
     assert r.status_code == 200 and r.json()["state"] == "PENDING_APPROVAL"
     assert [s for s, _ in approval_rows(p["id"])] == ["INVALIDATED", "PENDING"]
     stale = decide(ctx, old["id"])
@@ -160,12 +161,21 @@ def test_changed_details_invalidate_a_pending_approval(ctx):
     assert approval_rows(p["id"]) == [("INVALIDATED", False)] and "approval.invalidated" in actions(p["id"])
 
 
-def test_amended_amount_that_differs_from_the_catalog_cannot_be_authorized(ctx):
+@pytest.mark.parametrize("body", [{"amount": "1.00"}, {"merchant": "Elsewhere"}])
+def test_amend_rejects_client_supplied_financial_values(ctx, body):
     p = ctx.propose("laptop", "LT-LITE13").json()
-    ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={"amount": "30000"})
-    r = ctx.approve(p["id"])
-    assert r.status_code == 409 and r.json()["error"] == "revalidation_failed"
-    assert proposal(ctx, p)["state"] == "BLOCKED" and reserved(ctx) == 0
+    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json=body)
+    assert r.status_code == 422
+    assert proposal(ctx, p)["amount"] == p["amount"] and approval_rows(p["id"]) == [("PENDING", False)]
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"json": {}}])
+def test_amend_takes_the_price_from_the_catalog(ctx, kwargs):
+    p = ctx.propose("laptop", "LT-LITE13").json()
+    reprice("LT-LITE13", "30000")
+    r = ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, **kwargs)
+    assert r.status_code == 200 and D(r.json()["amount"]) == D("30000")
+    assert ctx.approve(p["id"]).status_code == 200 and reserved(ctx) == D("30000")
 
 
 # ------------------------------------------------------------------ revalidation of policy and budget before payment
@@ -281,7 +291,7 @@ def test_concurrent_decision_and_expiry_sweep_never_overwrite_each_other(ctx):
 def test_invalid_transitions_use_consistent_error_bodies(ctx, fake_pp):
     p = ctx.propose("laptop", "LT-LITE13").json()
     ctx.c.post(f"/api/proposals/{p['id']}/cancel", headers=ctx.h)
-    responses = [ctx.c.post(f"/api/proposals/{p['id']}/cancel", headers=ctx.h), ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={"amount": "1000"}),
+    responses = [ctx.c.post(f"/api/proposals/{p['id']}/cancel", headers=ctx.h), ctx.c.post(f"/api/proposals/{p['id']}/amend", headers=ctx.h, json={}),
                  order(ctx, p), ctx.c.post("/api/payments/capture", headers=ctx.h, json={"paypal_order_id": "ORDER0001"})]
     for r in responses:
         assert r.status_code in (404, 409) and set(r.json()) >= {"error", "detail"}, (r.status_code, r.text)

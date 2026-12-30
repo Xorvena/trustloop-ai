@@ -22,14 +22,22 @@ ALLOWED: dict[S, set[S]] = {
 }
 
 
+# A terminal state never hides money PayPal actually took: with VERIFIED PayPal evidence these move to CAPTURED (recorded), or
+# back to PAYPAL_ORDER_CREATED when the evidence does not match our records (budget held for manual reconciliation).
+MONEY_RECOVERY_FROM = {S.CANCELLED, S.EXPIRED, S.FAILED}
+MONEY_RECOVERY_TO = {S.CAPTURED, S.PAYPAL_ORDER_CREATED}
+
+
 class InvalidTransition(Exception):
     pass
 
 
 def transition(db: Session, proposal: PurchaseProposal, new_state: S, *, actor: str,
-               reason: str = "", auto_approve_permitted: bool = False) -> PurchaseProposal:
+               reason: str = "", auto_approve_permitted: bool = False,
+               paypal_verified: bool = False) -> PurchaseProposal:
     current = S(proposal.state)
-    if new_state not in ALLOWED[current]:
+    recovery = paypal_verified and current in MONEY_RECOVERY_FROM and new_state in MONEY_RECOVERY_TO
+    if new_state not in ALLOWED[current] and not recovery:
         raise InvalidTransition(f"{current.value} -> {new_state.value} is not allowed")
     if current == S.EVALUATED and new_state == S.AUTHORIZED and not auto_approve_permitted:
         raise InvalidTransition("EVALUATED -> AUTHORIZED requires an explicit auto-approve policy")
