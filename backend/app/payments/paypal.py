@@ -84,10 +84,13 @@ class PayPalClient:
 
     def capture_order(self, order_id: str, request_id: str) -> dict:
         return self._req("POST", f"/v2/checkout/orders/{order_id}/capture", json={}, request_id=request_id,
-                         extra_headers={"Prefer": "return=representation"})
+                         extra_headers={"Prefer": "return=representation"})                   
 
     def get_order(self, order_id: str) -> dict:
         return self._req("GET", f"/v2/checkout/orders/{order_id}")
+
+    def get_capture(self, capture_id: str) -> dict:
+        return self._req("GET", f"/v2/payments/captures/{capture_id}")
 
     def verify_webhook(self, headers: dict, event: dict) -> bool:
         h = {k.lower(): v for k, v in headers.items()}
