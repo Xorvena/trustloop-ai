@@ -54,5 +54,6 @@ Search/parse responses also include `summary_used_fallback_model`, `intent_used_
 - `capture` and `reconcile` return `202` with `payment_status: "PENDING"` when the outcome is not confirmed. `202` is not success: do not ask the buyer to pay again.
 - `reconcile` returns `payment_status: "NOT_CAPTURED"` when PayPal has taken nothing.
 - New error codes: `payment_in_flight` (409: cancel or create-order while a payment is unresolved), `order_not_approved` (409), `lookup_failed` (503). `capture_failed` is `402` for a declined funding source (restart PayPal checkout). `verification_failed` (502) now leaves the proposal `PAYPAL_ORDER_CREATED` with the order `MISMATCH`.
+- Phase 3: transaction rows and proposals include `payment_order_status`; transaction detail adds `refunds` and `verification_needed`; `reconcile` adds `refund_check` for captured payments. Webhooks and refunds: see [payments.md](payments.md).
 - A completed-capture webhook answers `503` while the capture cannot be confirmed, so PayPal redelivers it.
 - Settings: `PAYMENT_SWEEPER_ENABLED` (default `true`), `PAYMENT_SWEEPER_INTERVAL_SECONDS` (60), `PAYMENT_CAPTURE_GRACE_SECONDS` (120; keep well above the PayPal HTTP timeout).

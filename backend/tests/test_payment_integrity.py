@@ -63,8 +63,17 @@ def capture_then_lose_response(fake, monkeypatch, exc=None):
     monkeypatch.setattr(fake, "capture_order", f)
 
 
+def make_due():
+    """Stand-in for waiting out the backoff."""
+    with SessionLocal() as db:
+        for po in db.scalars(select(PaymentOrder)):
+            po.next_check_at = None
+        db.commit()
+
+
 def sweep():
     from app.payments import sweeper
+    make_due()
     return sweeper.sweep_once()
 
 
@@ -492,3 +501,21 @@ def test_two_recorders_of_one_capture(ctx, fake_pp, monkeypatch):
     first, second = interleave(monkeypatch, "COMPLETED", lambda: reconcile(ctx, oid), lambda: reconcile(ctx, oid))
     assert first.status_code == second.status_code == 200 and second.json()["already_captured"] is True
     assert snap(pid) == ("CAPTURED", "COMPLETED", 1) and len(audits(pid, "payment.captured")) == 1
+
+
+@pytest.mark.parametrize("stale_view", ["APPROVED", "VOIDED"])
+def test_negative_answer_fetched_before_a_newer_attempt_is_discarded(ctx, fake_pp, monkeypatch, no_grace, stale_view):
+    from app.audit import service as audit
+    pid, oid = pay_setup(ctx)
+    real = fake_pp.get_order
+
+    def slow_lookup(order_id):
+        old = {**real(order_id), "status": stale_view}
+        with SessionLocal() as db:                       # while we waited for PayPal, a new capture attempt started
+            audit.record(db, action="payment.capture_started", actor="payments", proposal_id=pid, details={})
+            db.scalars(select(PaymentOrder)).one().status = "CAPTURING"
+            db.commit()
+        return old
+    monkeypatch.setattr(fake_pp, "get_order", slow_lookup)
+    reconcile(ctx, oid)
+    assert snap(pid) == ("PAYPAL_ORDER_CREATED", "CAPTURING", 0)

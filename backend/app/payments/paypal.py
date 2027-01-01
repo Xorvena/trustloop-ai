@@ -5,8 +5,11 @@ Endpoints used (PayPal REST, sandbox base https://api-m.sandbox.paypal.com):
   POST /v2/checkout/orders                       create order (intent CAPTURE), PayPal-Request-Id for idempotency
   POST /v2/checkout/orders/{id}/capture          capture approved order, PayPal-Request-Id for idempotency
   GET  /v2/checkout/orders/{id}                  look up an order to reconcile an uncertain capture
+  GET  /v2/payments/captures/{id}                 capture status (also reflects refunds)
+  GET  /v2/payments/refunds/{id}                  one refund (there is no "list the refunds of a capture" call)
   POST /v1/notifications/verify-webhook-signature  verify webhook authenticity
 """
+import json
 import time
 from decimal import Decimal
 
@@ -30,6 +33,10 @@ class PayPalError(Exception):
 
 class PayPalNotSent(PayPalError):
     """The request never left this server (no access token), so nothing can have happened at PayPal."""
+
+
+class VerificationUnavailable(Exception):
+    """PayPal could not tell us whether a webhook is genuine. Retryable; NOT the same as an invalid signature."""
 
 
 class PayPalClient:
@@ -57,12 +64,12 @@ class PayPalClient:
         return self._token
 
     def _req(self, method: str, path: str, *, json: dict | None = None, request_id: str | None = None,
-             extra_headers: dict | None = None) -> dict:
+             extra_headers: dict | None = None, content: bytes | None = None) -> dict:
         headers = {"Authorization": f"Bearer {self._auth()}", "Content-Type": "application/json", **(extra_headers or {})}
         if request_id:
             headers["PayPal-Request-Id"] = request_id
         try:
-            r = self._http.request(method, path, json=json, headers=headers)
+            r = self._http.request(method, path, json=json, content=content, headers=headers)
         except httpx.HTTPError as exc:
             raise PayPalError(0, f"network error: {type(exc).__name__}") from exc
         try:
@@ -89,20 +96,35 @@ class PayPalClient:
     def get_order(self, order_id: str) -> dict:
         return self._req("GET", f"/v2/checkout/orders/{order_id}")
 
-    def verify_webhook(self, headers: dict, event: dict) -> bool:
+    def get_capture(self, capture_id: str) -> dict:
+        return self._req("GET", f"/v2/payments/captures/{capture_id}")
+
+    def get_refund(self, refund_id: str) -> dict:
+        return self._req("GET", f"/v2/payments/refunds/{refund_id}")
+
+    def verify_webhook(self, headers: dict, raw_event: bytes) -> bool:
+        """`raw_event` is the exact request body (already known to be one JSON object). It is embedded byte for byte: re-serialising
+        it could change what PayPal signed. False = PayPal says it is not genuine; VerificationUnavailable = could not ask."""
         h = {k.lower(): v for k, v in headers.items()}
         if not self._s.paypal_webhook_id:
             raise ServiceError(503, "webhook_not_configured", "PAYPAL_WEBHOOK_ID is not configured; refusing unverified webhooks.")
         try:
-            body = {"auth_algo": h["paypal-auth-algo"], "cert_url": h["paypal-cert-url"], "transmission_id": h["paypal-transmission-id"],
-                    "transmission_sig": h["paypal-transmission-sig"], "transmission_time": h["paypal-transmission-time"],
-                    "webhook_id": self._s.paypal_webhook_id, "webhook_event": event}
+            fields = {"auth_algo": h["paypal-auth-algo"], "cert_url": h["paypal-cert-url"], "transmission_id": h["paypal-transmission-id"],
+                      "transmission_sig": h["paypal-transmission-sig"], "transmission_time": h["paypal-transmission-time"],
+                      "webhook_id": self._s.paypal_webhook_id}
         except KeyError:
             return False
+        body = json.dumps(fields).encode()[:-1] + b', "webhook_event": ' + raw_event + b"}"
         try:
-            return self._req("POST", "/v1/notifications/verify-webhook-signature", json=body).get("verification_status") == "SUCCESS"
-        except PayPalError:
-            return False
+            result = self._req("POST", "/v1/notifications/verify-webhook-signature", content=body)
+        except PayPalError as exc:
+            if exc.status in (400, 422) and not isinstance(exc, PayPalNotSent):
+                return False  # PayPal rejected the signature data itself
+            raise VerificationUnavailable(f"HTTP {exc.status}") from exc
+        status = result.get("verification_status")
+        if status not in ("SUCCESS", "FAILURE"):
+            raise VerificationUnavailable("unexpected verification response")
+        return status == "SUCCESS"
 
 
 def get_client() -> PayPalClient:  # overridable in tests via dependency/monkeypatch

@@ -167,7 +167,8 @@ def test_webhook_rejects_unverified_and_dedupes(ctx, fake_pp):
     r = ctx.c.post("/api/payments/webhook", json=cap_event)
     assert r.status_code == 200 and r.json()["status"] == "reconciled"  # browser never called capture; webhook reconciled it
     assert ctx.c.post("/api/payments/webhook", json=cap_event).json()["status"] == "duplicate_ignored"
-    refund = {"id": "WH-2", "event_type": "PAYMENT.CAPTURE.REFUNDED", "resource": {"id": f"CAP{oid}"}}
+    paypal_refund = fake_pp.add_refund(oid, "REF-9", value="385.42")   # the event's resource is the REFUND; `up` names the capture
+    refund = {"id": "WH-2", "event_type": "PAYMENT.CAPTURE.REFUNDED", "resource": {k: v for k, v in paypal_refund.items() if k != "_capture"}}
     assert ctx.c.post("/api/payments/webhook", json=refund).status_code == 200
     assert ctx.c.get(f"/api/transactions/{p['id']}", headers=ctx.h).json()["payment_status"] == "REFUNDED"
 

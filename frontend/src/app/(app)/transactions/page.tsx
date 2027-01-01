@@ -7,10 +7,11 @@ import { PayPalCheckout } from "@/components/shopping/PayPalCheckout";
 import { Button, Card, ConfirmDialog, EmptyState, ErrorState, Modal, PageHeader, SkeletonRows, StatusBadge, useToast } from "@/components/shared/ui";
 import { useApi } from "@/hooks/useApi";
 import { api, ApiError } from "@/lib/api";
+import { unresolvedLabel } from "@/lib/payment";
 import { formatDate, formatMoney } from "@/lib/utils";
 import type { AuditEntry, Proposal, TxRow } from "@/types";
 
-interface Detail extends TxRow { proposal: Proposal; receipt: Record<string, string> | null; audit: AuditEntry[]; payment_order?: { paypal_order_id: string; status: string } | null }
+interface Detail extends TxRow { proposal: Proposal; receipt: Record<string, string> | null; audit: AuditEntry[]; payment_order?: { paypal_order_id: string; status: string } | null; refunds?: { id: string; amount: string; currency: string; status: string; created_at: string }[]; verification_needed?: { kind: string; since: string }[] }
 const sel = "rounded-lg border border-navy-600 bg-navy-900 px-3 py-2 text-sm";
 
 function DetailView({ id, onChanged }: { id: string; onChanged: () => void }) {
@@ -26,8 +27,9 @@ function DetailView({ id, onChanged }: { id: string; onChanged: () => void }) {
   }
   async function checkPayment(orderId: string) {
     try {
-      const r = await api<{ payment_status: string }>("/api/payments/reconcile", { method: "POST", body: { paypal_order_id: orderId } });
-      toast("ok", r.payment_status === "PENDING" ? "Still waiting for PayPal to confirm." : `Payment status: ${r.payment_status}`);
+      const r = await api<{ payment_status: string; refund_check?: string }>("/api/payments/reconcile", { method: "POST", body: { paypal_order_id: orderId } });
+      if (r.refund_check === "unavailable") toast("err", "PayPal could not be reached to check refunds. It will be retried.");
+      else toast("ok", r.payment_status === "PENDING" ? "Still waiting for PayPal to confirm." : `Payment status: ${r.payment_status}`);
     } catch (e) { toast("err", e instanceof ApiError ? e.message : "Could not check the payment"); }
     done();
   }
@@ -49,6 +51,9 @@ function DetailView({ id, onChanged }: { id: string; onChanged: () => void }) {
         <div><Button variant="danger" onClick={() => setConfirmCancel(true)}>Cancel this proposal</Button><p className="mt-1 text-xs text-slate-500">Unpaid. Cancelling frees its budget and makes it impossible to pay.</p></div>)}
       <ConfirmDialog open={confirmCancel} danger busy={cancelling} title="Cancel this proposal?" confirmLabel="Cancel proposal" onConfirm={cancel} onClose={() => setConfirmCancel(false)}
         body={<>This cannot be undone. A cancelled proposal can never be paid, even if a PayPal order exists.</>} />
+      {!!data.verification_needed?.length && <p className="rounded-lg bg-amber-500/10 p-3 text-xs text-slate-300">This payment’s status needs verification with PayPal. It is being tracked; the amounts shown may be incomplete.</p>}
+      {!!data.refunds?.length && <div className="rounded-lg bg-navy-900 p-3"><p className="mb-1 font-medium text-strong">Refunds</p>{data.refunds.map((r) => <p key={r.id} className="text-xs text-slate-400"><span className="font-mono">{r.id}</span> · {r.currency} {r.amount} · {r.status} · {formatDate(r.created_at)}</p>)}<p className="mt-1 text-xs text-slate-500">Refunds do not restore your budget.</p></div>}
+      {data.receipt && order && <Button variant="outline" onClick={() => checkPayment(order.paypal_order_id)}>Check for refunds</Button>}
       {data.receipt && <div className="rounded-lg bg-navy-900 p-3"><p className="mb-1 font-medium text-strong">Receipt</p>{Object.entries(data.receipt).filter(([, v]) => v).map(([k, v]) => <p key={k} className="text-xs text-slate-400"><span className="text-slate-600">{k.replaceAll("_", " ")}:</span> <span className="font-mono">{v}</span></p>)}</div>}
       <div><p className="mb-1 font-medium text-strong">Audit trail</p><ul className="space-y-1">{data.audit.map((a) => <li key={a.id} className="text-xs text-slate-400"><span className="font-mono text-violet-400">{a.action}</span> · {a.actor} · {formatDate(a.timestamp)}</li>)}</ul></div>
     </div>
@@ -63,7 +68,7 @@ export default function Transactions() {
 
   function exportCsv() {
     if (!data?.length) return;
-    const rows = [["id", "product", "merchant", "amount", "currency", "agent", "decision", "state", "payment_status", "created_at"], ...data.map((t) => [t.id, t.product_name, t.merchant, t.amount, t.currency, t.agent_id, t.decision ?? "", t.state, t.payment_status ?? "", t.created_at])];
+    const rows = [["id", "product", "merchant", "amount", "currency", "agent", "decision", "state", "payment_status", "created_at"], ...data.map((t) => [t.id, t.product_name, t.merchant, t.amount, t.currency, t.agent_id, t.decision ?? "", t.state, unresolvedLabel(t.payment_order_status) ?? t.payment_status ?? "", t.created_at])];
     const csv = rows.map((r) => r.map((c) => `"${String(c).replaceAll('"', '""')}"`).join(",")).join("\n");
     const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })), download: "trustloop-transactions.csv" });
     a.click(); URL.revokeObjectURL(a.href);
@@ -85,7 +90,7 @@ export default function Transactions() {
             <tbody className="divide-y divide-navy-700">{data.map((t) => (
               <tr key={t.id} tabIndex={0} onKeyDown={(e) => e.key === "Enter" && setOpen(t.id)} onClick={() => setOpen(t.id)} className="cursor-pointer hover:bg-navy-800">
                 <td className="p-3 font-mono text-xs text-slate-500">{t.id.slice(0, 8)}</td><td className="text-slate-200">{t.product_name}<div className="text-xs text-slate-500">{t.merchant}</div></td><td className="text-slate-400">{t.agent_name}</td>
-                <td>{formatMoney(t.amount, t.currency)}</td><td><StatusBadge value={t.decision} /></td><td><StatusBadge value={t.state} /></td><td>{t.payment_status ? <StatusBadge value={t.payment_status} /> : <span className="text-xs text-slate-500">{["AUTHORIZED", "PAYPAL_ORDER_CREATED"].includes(t.state) ? "Not paid yet" : "—"}</span>}</td><td className="text-xs text-slate-500">{formatDate(t.created_at)}</td></tr>))}</tbody></table>)}
+                <td>{formatMoney(t.amount, t.currency)}</td><td><StatusBadge value={t.decision} /></td><td><StatusBadge value={t.state} /></td><td>{unresolvedLabel(t.payment_order_status) ? <span className="text-xs text-warn">{unresolvedLabel(t.payment_order_status)}</span> : t.payment_status ? <StatusBadge value={t.payment_status} /> : <span className="text-xs text-slate-500">{["AUTHORIZED", "PAYPAL_ORDER_CREATED"].includes(t.state) ? "Not paid yet" : "—"}</span>}</td><td className="text-xs text-slate-500">{formatDate(t.created_at)}</td></tr>))}</tbody></table>)}
       </Card>
       <Modal open={!!open} onClose={() => setOpen(null)} title="Transaction details">{open && <DetailView id={open} onChanged={reload} />}</Modal>
     </>

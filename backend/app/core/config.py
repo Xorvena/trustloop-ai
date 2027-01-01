@@ -6,8 +6,11 @@ the features that need them return explicit 503 "not configured" errors.
 from decimal import Decimal
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+PAYPAL_URLS = {"sandbox": "https://api-m.sandbox.paypal.com", "live": "https://api-m.paypal.com"}
 
 
 class Settings(BaseSettings):
@@ -33,6 +36,7 @@ class Settings(BaseSettings):
     paypal_client_id: str = ""
     paypal_client_secret: str = ""
     paypal_webhook_id: str = ""
+    paypal_env: str = "sandbox"  # "sandbox" | "live"
     paypal_base_url: str = "https://api-m.sandbox.paypal.com"
     # PayPal may not settle INR for every account/country. Orders are created in this
     # currency, converted server-side from the authoritative DB amount.
@@ -44,6 +48,9 @@ class Settings(BaseSettings):
     payment_sweeper_enabled: bool = True
     payment_sweeper_interval_seconds: float = 60.0
     payment_capture_grace_seconds: float = 120.0  # how long a capture may still be in progress; keep well above the PayPal timeout
+    payment_lease_seconds: float = 300.0  # how long one instance owns a scheduled check before another may retry it
+    refund_watch_days: int = 210  # how long completed payments are polled (PayPal allows refunds for 180 days)
+    ops_alert_email: str = ""  # optional operator address for reconciliation alerts
 
     # Product sources. "curated" = built-in demo catalog; "dummyjson" = free demo API with real product photos (not a real retailer).
     product_providers: str = "curated,dummyjson"
@@ -62,6 +69,18 @@ class Settings(BaseSettings):
 
     rate_limit_enabled: bool = True 
     approval_ttl_minutes: int = 30
+
+    @model_validator(mode="after")
+    def _paypal_endpoint_matches_mode(self):
+        """Only PayPal's two official hosts; Live needs PAYPAL_ENV=live AND the Live URL, so it cannot happen by accident."""
+        self.paypal_env = self.paypal_env.strip().lower()
+        expected = PAYPAL_URLS.get(self.paypal_env)
+        if expected is None:
+            raise ValueError("PAYPAL_ENV must be 'sandbox' or 'live'")
+        self.paypal_base_url = self.paypal_base_url.strip().rstrip("/")
+        if self.paypal_base_url != expected:
+            raise ValueError(f"PAYPAL_BASE_URL must be {expected} when PAYPAL_ENV={self.paypal_env}")
+        return self
 
     @field_validator("database_url")
     @classmethod

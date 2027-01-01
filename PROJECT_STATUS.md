@@ -12,7 +12,11 @@ Base: `e7681af`. No migration. Verified only against the in-memory fake PayPal; 
 - A capture that does not match our records is `MISMATCH`: budget held, no transaction, no retry. Expected and observed values are in the `payment.mismatch` audit entry.
 - `amend` accepts no client values.
 
-Open limitations: there is no tool to resolve a `MISMATCH`; an order PayPal can no longer return stays `UNKNOWN`; rows already `FAILED` or `CANCELLED` are only re-checked through the reconcile endpoint or a new webhook event; refund/reversal events are still matched incorrectly (Milestone 2); the Transactions list shows an unresolved payment as "Not paid yet".
+## Phase 3, Milestones 2 and 3: refunds, webhooks, sandbox support
+
+Base: `d253dd3`. Migration `0006`. Behaviour: [docs/payments.md](docs/payments.md). Sandbox runbook: [docs/paypal-sandbox.md](docs/paypal-sandbox.md). **No real PayPal sandbox or Supabase run yet.**
+
+Open limitations: no tool resolves a `MISMATCH`; no refund can be discovered if neither its webhook nor the order lookup reveals its ID (it is flagged, not invented); reversal events are only flagged for review (no lookup can confirm them, and nothing records `REVERSED`); alerts need SMTP; payments already `FAILED`/`CANCELLED` by old code are re-checked only via reconcile or a webhook.
 
 ## Phase 2: governance and financial safety
 
@@ -38,7 +42,7 @@ Base: `100e7e19fd904b646eaf7afda611f6424f77173b` (Phase 1 merged, plus the appro
 
 ### Design decisions
 - **Reservation = proposal state.** The budget view is one aggregate query over proposals in states `PENDING_APPROVAL`, `AUTHORIZED`, `PAYPAL_ORDER_CREATED` (reserved) and `CAPTURED` (spent). Releasing is therefore the state change itself, in the same transaction; nothing can drift or be double counted, and a captured purchase is never also reserved.
-- **Time windows** are rolling (24 h, 7 days), so they do not depend on a timezone. A purchase counts toward the windows for as long as it holds budget (reserved), however long ago it was proposed or amended, and after capture for the window following its capture time. Refunds do not yet free spending (Phase 4).
+- **Time windows** are rolling (24 h, 7 days), so they do not depend on a timezone. A purchase counts toward the windows for as long as it holds budget (reserved), however long ago it was proposed or amended, and after capture for the window following its capture time. Refunds do not free spending (deliberately deferred).
 - **Locking.** Proposal creation and amendment first write to the user's row (`lock_user_budget`): a row lock on PostgreSQL, the database write lock on SQLite. Budget-increasing requests of one user are serialised until commit, so check-and-reserve cannot race. Approve, order creation, capture, cancel and expiry never increase any total and need no lock (see "Capture and the rolling windows" below). READ COMMITTED is sufficient because a waiting transaction re-reads committed data with a fresh snapshot per statement. Trade-off: one user's proposals are processed one at a time.
 - **Precedence** (documented in `policies/engine.py`): hard blocks > review > approval-needed; policy limits and agent limits are independent ceilings, so an agent limit can only tighten; blocklist beats allowlist; missing agent or policy fails closed. There is no system-wide tier in this codebase: the user's active policy is the top level.
 - **Approval decisions** are claimed with one guarded `UPDATE ... WHERE status = 'PENDING' AND expires_at > now`; the claim commits only together with revalidation, the state change and the audit event. The proposal's optimistic version check also allows only one winner, so the two layers back each other up.

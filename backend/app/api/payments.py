@@ -1,3 +1,5 @@
+import json
+
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.orm import Session
 
@@ -6,7 +8,7 @@ from app.core.errors import ServiceError
 from app.core.security import current_user, rate_limit
 from app.database.session import get_db
 from app.models import User
-from app.payments import service
+from app.payments import service, webhooks
 from app.schemas.schemas import CaptureIn, CreateOrderIn
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
@@ -17,7 +19,7 @@ def public_config(user: User = Depends(current_user)):
     """Only PUBLIC values for the PayPal JS SDK. The client secret never leaves the backend."""
     s = get_settings()
     return {"client_id": s.paypal_client_id or None, "currency": s.paypal_currency, "configured": bool(s.paypal_client_id and s.paypal_client_secret),
-            "inr_rate": str(s.inr_per_unit_paypal_currency), "disable_funding": ",".join(x.strip() for x in s.paypal_disable_funding.split(",") if x.strip()), "environment": "sandbox" if "sandbox" in s.paypal_base_url else "live"}
+            "inr_rate": str(s.inr_per_unit_paypal_currency), "disable_funding": ",".join(x.strip() for x in s.paypal_disable_funding.split(",") if x.strip()), "environment": s.paypal_env}
 
 
 @router.post("/create-order", dependencies=[Depends(rate_limit("pay", 20))])
@@ -44,10 +46,11 @@ def _with_status(response: Response, result: dict) -> dict:
 
 @router.post("/webhook")
 async def webhook(request: Request, db: Session = Depends(get_db)):
+    raw = await request.body()  # verified byte for byte
     try:
-        event = await request.json()
-    except Exception:
+        event = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         raise ServiceError(400, "bad_payload", "Invalid JSON.")
     if not isinstance(event, dict):
         raise ServiceError(400, "bad_payload", "Invalid event.")
-    return service.handle_webhook(db, dict(request.headers), event)
+    return webhooks.handle(db, dict(request.headers), raw, event)

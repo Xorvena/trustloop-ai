@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.serializers import proposal_out
 from app.risk import provenance
@@ -12,7 +12,8 @@ from app.audit import service as audit_svc
 from app.approvals import service as approvals
 from app.core.security import current_user
 from app.database.session import get_db
-from app.models import Agent, Approval, AuditLog, PaymentOrder, ProposalState as S, PurchaseProposal, Transaction, User
+from app.models import (Agent, Approval, AuditLog, PaymentOrder, ProposalState as S, PurchaseProposal, ReconciliationIssue, Refund,
+                        Transaction, User)
 from app.services import trust
 
 router = APIRouter(prefix="/api", tags=["reporting"])
@@ -22,7 +23,16 @@ def _tx_row(p: PurchaseProposal, t: Transaction | None) -> dict:
     return {"id": p.id, "transaction_id": t.id if t else None, "product_name": p.product_name, "merchant": p.merchant,
             "amount": str(p.amount), "currency": p.currency, "agent_id": p.agent.agent_code, "agent_name": p.agent.name,
             "decision": p.decision, "state": p.state, "payment_status": t.payment_status if t else None,
-            "risk_level": p.risk.level if p.risk else None, "created_at": p.created_at}
+            "risk_level": p.risk.level if p.risk else None, "created_at": p.created_at,
+            "payment_order_status": p.payment_order.status if p.payment_order else None}
+
+
+def _refunds(db: Session, t: Transaction | None) -> list[dict]:
+    if not t:
+        return []
+    rows = db.scalars(select(Refund).where(Refund.transaction_id == t.id).order_by(Refund.created_at))
+    return [{"id": r.paypal_refund_id, "amount": f"{r.amount:.2f}", "currency": r.currency, "status": r.status,
+             "created_at": r.created_at, "updated_at": r.updated_at} for r in rows]
 
 
 @router.get("/transactions")
@@ -31,7 +41,7 @@ def list_transactions(q: str | None = None, state: str | None = None, decision: 
                       user: User = Depends(current_user), db: Session = Depends(get_db)):
     approvals.expire_stale(db, user.id)
     db.commit()
-    stmt = select(PurchaseProposal, Transaction).outerjoin(Transaction, Transaction.proposal_id == PurchaseProposal.id) \
+    stmt = select(PurchaseProposal, Transaction).options(selectinload(PurchaseProposal.payment_order)).outerjoin(Transaction, Transaction.proposal_id == PurchaseProposal.id) \
         .join(Agent, Agent.id == PurchaseProposal.agent_id).where(PurchaseProposal.user_id == user.id)
     if q:
         like = f"%{q.lower()}%"
@@ -60,6 +70,9 @@ def get_transaction(pid: str, user: User = Depends(current_user), db: Session = 
                                            "charged": f"{t.charge_amount} {t.charge_currency}", "payment_status": t.payment_status, **(t.receipt or {})},
             "payment_order": None if not po else {"paypal_order_id": po.paypal_order_id, "status": po.status,
                                                   "charge_amount": str(po.charge_amount), "charge_currency": po.charge_currency},
+            "refunds": _refunds(db, t),
+            "verification_needed": [{"kind": i.kind, "since": i.first_seen_at} for i in db.scalars(select(ReconciliationIssue).where(
+                ReconciliationIssue.proposal_id == p.id, ReconciliationIssue.status == "OPEN"))],
             "approvals": [{"id": a.id, "status": a.status, "kind": a.kind, "expires_at": a.expires_at, "decided_at": a.decided_at} for a in aps],
             "audit": [{"id": l.id, "timestamp": l.timestamp, "actor": l.actor, "action": l.action, "details": l.details} for l in logs]}
 

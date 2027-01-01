@@ -11,9 +11,10 @@ from app.audit import service as audit
 from app.core.config import get_settings
 from app.core.errors import ServiceError
 from app.models import (Approval, ApprovalStatus, AuditLog, PaymentOrder, ProposalState as S, PurchaseProposal, Transaction,
-                        WebhookEvent, as_utc, utcnow)
+                        as_utc, utcnow)
 from app.payments import paypal
-from app.payments.state import IN_FLIGHT, lock_proposal, order_for, set_status
+from app.payments import refunds
+from app.payments.state import IN_FLIGHT, lock_proposal, set_status
 from app.services import proposals as proposal_svc
 from app.services import state_machine as sm
 from app.services import trust
@@ -195,6 +196,9 @@ def _transaction(db: Session, proposal_id: str) -> Transaction | None:
     return db.scalars(select(Transaction).where(Transaction.proposal_id == proposal_id)).first()
 
 
+transaction_for = _transaction
+
+
 def _pending_view(po: PaymentOrder) -> dict:
     return {**_order_view(po), "payment_status": "PENDING", "already_captured": False,
             "detail": "The payment outcome is not confirmed yet. Do not pay again; it will be checked automatically."}
@@ -207,6 +211,14 @@ def _mismatch_error() -> ServiceError:
 def _last_attempt(db: Session, proposal_id: str) -> AuditLog | None:
     return db.scalars(select(AuditLog).where(AuditLog.proposal_id == proposal_id, AuditLog.action == "payment.capture_started")
                       .order_by(AuditLog.timestamp.desc())).first()
+
+
+def _attempt_id(db: Session, proposal_id: str) -> str | None:
+    last = _last_attempt(db, proposal_id)
+    return last.id if last else None
+
+
+_CURRENT = object()
 
 
 def capture_is_stale(db: Session, po: PaymentOrder, grace_seconds: float) -> bool:
@@ -294,10 +306,25 @@ def _capture_error(db: Session, po_id: str, attempt: str, exc: Exception) -> dic
 
 
 def reconcile_for_user(db: Session, user_id: str, paypal_order_id: str) -> dict:
-    result = reconcile(db, _own_order(db, user_id, paypal_order_id), actor=f"user:{user_id}")
+    po = _own_order(db, user_id, paypal_order_id)
+    result = reconcile(db, po, actor=f"user:{user_id}")
+    if result.get("transaction_id"):  # an existing transaction is still checked for refunds
+        return {**result, **_check_refunds(db, result["proposal_id"], actor=f"user:{user_id}")}
     if result.get("payment_status") == "NOT_CAPTURED":
         return {**result, "detail": "PayPal has not captured this order."}
     return result
+
+
+def _check_refunds(db: Session, proposal_id: str, *, actor: str) -> dict:
+    try:
+        clean = refunds.sync_payment(db, proposal_id, actor=actor)
+        refunds.close_watch_if_done(db, proposal_id, clean)
+        check = "ok" if clean else "needs_review"
+    except refunds.Transient as exc:
+        db.rollback()
+        log.warning("refund check for %s unavailable (%s)", proposal_id, exc)
+        check = "unavailable"
+    return {"refund_check": check, "payment_status": _transaction(db, proposal_id).payment_status}
 
 
 def reconcile(db: Session, po: PaymentOrder, *, actor: str, pending_if_not_captured: bool = False, strict: bool = False) -> dict:
@@ -310,6 +337,7 @@ def reconcile(db: Session, po: PaymentOrder, *, actor: str, pending_if_not_captu
         return _receipt_view(done, True)
     if po.status == "MISMATCH":
         raise _mismatch_error()
+    attempt = _attempt_id(db, po.proposal_id)  # a "nothing happened" answer is only valid for this attempt
     db.commit()  # hold nothing while calling PayPal
     try:
         order = paypal.get_client().get_order(order_id)
@@ -318,7 +346,7 @@ def reconcile(db: Session, po: PaymentOrder, *, actor: str, pending_if_not_captu
         if strict:
             raise ServiceError(503, "lookup_failed", "PayPal could not be queried; please redeliver.") from exc
         return _mark_unknown_if_stale(db, po_id)
-    result = _apply_evidence(db, po_id, order, actor=actor)
+    result = _apply_evidence(db, po_id, order, actor=actor, asked_for_attempt=attempt)
     if pending_if_not_captured and result.get("payment_status") == "NOT_CAPTURED":
         return _pending_view(db.get(PaymentOrder, po_id))
     return result
@@ -383,7 +411,7 @@ def _observed(order: dict) -> dict:
                          for u in units for c in (u.get("payments") or {}).get("captures", [])]}
 
 
-def _apply_evidence(db: Session, po_id: str, order: dict, *, actor: str) -> dict:
+def _apply_evidence(db: Session, po_id: str, order: dict, *, actor: str, asked_for_attempt=_CURRENT) -> dict:
     """The only place a capture is recorded. Runs under the proposal lock and commits."""
     po = db.get(PaymentOrder, po_id)
     p, po = lock_proposal(db, po.proposal_id)
@@ -398,6 +426,10 @@ def _apply_evidence(db: Session, po_id: str, order: dict, *, actor: str) -> dict
     if outcome == "CAPTURED" and db.scalars(select(Transaction).where(Transaction.paypal_capture_id == cap["id"])).first():
         outcome, problems = "MISMATCH", ["capture_id_already_recorded"]
 
+    if (outcome in ("DECLINED", "VOIDED", "NOT_CAPTURED") and asked_for_attempt is not _CURRENT
+            and _attempt_id(db, p.id) != asked_for_attempt):
+        db.commit()  # fetched before a newer capture attempt started: it says nothing about that attempt
+        return _pending_view(po)
     if outcome == "CAPTURED":
         return _record_capture(db, p, po, order, cap, actor)
     if outcome == "MISMATCH":
@@ -441,6 +473,7 @@ def _record_capture(db: Session, p: PurchaseProposal, po: PaymentOrder, order: d
     try:
         db.add(t)
         set_status(db, po, "COMPLETED", actor=actor, reason="verified PayPal capture")
+        po.refund_watch_until = refunds.watch_deadline(cap.get("create_time"))
         sm.transition(db, p, S.CAPTURED, actor=actor, reason="verified PayPal capture", paypal_verified=True)
         if previous_state != S.PAYPAL_ORDER_CREATED.value:
             audit.record(db, action="payment.late_capture_recorded", actor=actor, user_id=p.user_id, proposal_id=p.id,
@@ -456,44 +489,3 @@ def _record_capture(db: Session, p: PurchaseProposal, po: PaymentOrder, order: d
             raise
         return _receipt_view(existing, True)
     return _receipt_view(t, False)
-
-
-def handle_webhook(db: Session, headers: dict, event: dict) -> dict:
-    if not paypal.get_client().verify_webhook(headers, event):
-        audit.record(db, action="webhook.rejected", actor="paypal_webhook", details={"reason": "signature verification failed"})
-        db.commit()
-        raise ServiceError(400, "invalid_signature", "Webhook signature verification failed.")
-    eid, etype = event.get("id", ""), event.get("event_type", "")
-    if db.get(WebhookEvent, eid):
-        return {"status": "duplicate_ignored"}
-    res = event.get("resource", {})
-    order_id = (res.get("supplementary_data", {}).get("related_ids", {}) or {}).get("order_id")
-    status = "processed"
-    # Capture events only trigger a lookup: PayPal's order is the evidence, and a recorded capture is never overwritten by them.
-    if etype in ("PAYMENT.CAPTURE.COMPLETED", "PAYMENT.CAPTURE.DENIED") and order_id:
-        po = db.scalars(select(PaymentOrder).where(PaymentOrder.paypal_order_id == order_id)).first()
-        if po and not _transaction(db, po.proposal_id):
-            try:
-                reconcile(db, po, actor="paypal_webhook", strict=True)
-            except ServiceError as exc:
-                if exc.code == "lookup_failed":
-                    raise  # event NOT stored, so PayPal's redelivery is processed
-            if _transaction(db, po.proposal_id):
-                status = "reconciled"
-            elif etype == "PAYMENT.CAPTURE.COMPLETED" and order_for(db, po.proposal_id).status != "MISMATCH":
-                db.commit()  # PayPal's lookup is behind its event: keep the event unprocessed so it is delivered again
-                raise ServiceError(503, "capture_not_visible", "The capture is not visible yet; please redeliver.")
-    elif etype in ("PAYMENT.CAPTURE.REFUNDED", "PAYMENT.CAPTURE.REVERSED") and res.get("id"):
-        t = db.scalars(select(Transaction).where(Transaction.paypal_capture_id == res["id"])).first()
-        if t:
-            t.payment_status = etype.rsplit(".", 1)[1]
-            audit.record(db, action="transaction.payment_status_changed", actor="paypal_webhook", user_id=t.user_id,
-                         proposal_id=t.proposal_id, details={"event_id": eid, "payment_status": t.payment_status})
-    try:
-        db.add(WebhookEvent(id=eid, event_type=etype))
-        audit.record(db, action="webhook.received", actor="paypal_webhook", details={"event_id": eid, "event_type": etype, "order_id": order_id})
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        return {"status": "duplicate_ignored"}
-    return {"status": status}

@@ -258,6 +258,7 @@ class RiskOut(ORM):
 
 class ProposalOut(BaseModel):
     id: str
+    payment_order_status: str | None = None
     agent_id: str  # public agent code
     agent_name: str
     product_id: str

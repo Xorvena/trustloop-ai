@@ -38,6 +38,8 @@ class FakePayPal:
         self.webhook_ok = True
         self.tamper_amount = False
         self.decline = False
+        self.refunds: dict[str, dict] = {}
+        self.capture_status: dict[str, str] = {}
         self._n = itertools.count(1)
 
     def create_order(self, *, reference_id, amount, currency, description, request_id):
@@ -65,10 +67,38 @@ class FakePayPal:
         o = self.orders[order_id]
         value = o["amount"] + (Decimal("1.00") if self.tamper_amount else 0)
         return {"id": order_id, "status": "COMPLETED", "purchase_units": [{"reference_id": o["reference_id"], "payments": {"captures": [
-            {"id": f"CAP{order_id}", "status": "COMPLETED", "amount": {"value": f"{value:.2f}", "currency_code": o["currency"]}}]}}]}
+            {"id": f"CAP{order_id}", "status": "COMPLETED", "amount": {"value": f"{value:.2f}", "currency_code": o["currency"]}}],
+            "refunds": [{"id": r["id"]} for r in self.refunds.values() if r["_capture"] == f"CAP{order_id}"]}}]}
 
-    def verify_webhook(self, headers, event):
+    def verify_webhook(self, headers, raw_event):
+        self.verified_bodies = [*getattr(self, "verified_bodies", []), raw_event]
         return self.webhook_ok
+
+    def _order_of_capture(self, capture_id):
+        return next((o for o in self.orders.values() if f"CAP{o['id']}" == capture_id and o.get("captured")), None)
+
+    def get_capture(self, capture_id):
+        o = self._order_of_capture(capture_id)
+        if o is None:
+            raise paypal.PayPalError(404, {})
+        mine = [r for r in self.refunds.values() if r["_capture"] == capture_id and r["status"] == "COMPLETED"]
+        total = sum((Decimal(v) for r in mine if str(v := r.get("amount", {}).get("value", "")).replace(".", "", 1).isdigit()), Decimal(0))
+        status = "COMPLETED" if not total else "REFUNDED" if total >= o["amount"] else "PARTIALLY_REFUNDED"
+        return {"id": capture_id, "status": self.capture_status.get(capture_id, status),
+                "amount": {"value": f"{o['amount']:.2f}", "currency_code": o["currency"]},
+                "supplementary_data": {"related_ids": {"order_id": o["id"]}}}
+
+    def add_refund(self, order_id, refund_id="REF1", value="10.00", status="COMPLETED", currency=None):
+        o, capture_id = self.orders[order_id], f"CAP{order_id}"
+        self.refunds[refund_id] = {"_capture": capture_id, "id": refund_id, "status": status,
+                                   "amount": {"value": value, "currency_code": currency or o["currency"]},
+                                   "links": [{"rel": "up", "href": f"https://api-m.sandbox.paypal.com/v2/payments/captures/{capture_id}"}]}
+        return self.refunds[refund_id]
+
+    def get_refund(self, refund_id):
+        if refund_id not in self.refunds:
+            raise paypal.PayPalError(404, {})
+        return {k: v for k, v in self.refunds[refund_id].items() if not k.startswith("_")}
 
 
 @pytest.fixture(autouse=True)
