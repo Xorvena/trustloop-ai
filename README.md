@@ -91,7 +91,8 @@ Click **Create demo setup** on the dashboard. It creates the ₹75,000 / ₹25,0
 | `JWT_SECRET` | Generate locally (command above) |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Google AI Studio. Default `gemini-3.8-flash` (listed as stable in the official model docs on 2026-11-04). After setting your key, sign in and open `GET /api/health/gemini` in Swagger (`/docs`) to confirm the model exists for your key. |
 | `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` | PayPal Developer Dashboard → Sandbox app |
-| `PAYPAL_WEBHOOK_ID` | Sandbox app → add webhook → `https://<public-backend>/api/payments/webhook`; events: `PAYMENT.CAPTURE.COMPLETED/DENIED/REFUNDED/REVERSED`. Needs a public URL (use the Render deploy or a tunnel). |
+| `PAYPAL_WEBHOOK_ID` | Sandbox app → add webhook → `https://<public-backend>/api/payments/webhook`; events: see [docs/payments.md](docs/payments.md#webhooks). Needs a public URL; for testing follow [docs/paypal-sandbox.md](docs/paypal-sandbox.md). |
+| `PAYPAL_ENV` | `sandbox` (default) or `live`; `PAYPAL_BASE_URL` must be the matching official PayPal URL. |
 | `DATABASE_URL` | Supabase → Project Settings → Database → connection string (optional; SQLite works locally) |
 
 Use a Sandbox **buyer** account to approve checkout. No real money moves.

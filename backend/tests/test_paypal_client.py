@@ -71,10 +71,13 @@ def test_webhook_verification_request_shape(pp):
     client, seen = pp
     headers = {"PayPal-Auth-Algo": "SHA256withRSA", "PayPal-Cert-Url": "https://api.sandbox.paypal.com/cert", "PayPal-Transmission-Id": "t1",
                "PayPal-Transmission-Sig": "sig", "PayPal-Transmission-Time": "2026-11-07T00:00:00Z"}
-    assert client.verify_webhook(headers, {"id": "WH-EVENT"}) is True
-    body = json.loads([r for r in seen if r.url.path.endswith("verify-webhook-signature")][0].content)
-    assert body["webhook_id"] == "WH-123" and body["webhook_event"] == {"id": "WH-EVENT"} and body["transmission_sig"] == "sig"
-    assert client.verify_webhook({"PayPal-Auth-Algo": "x"}, {}) is False          # missing headers => rejected
+    raw = b'{ "id":"WH-EVENT", "summary": "\\u20b91.0", "amount": 1.50 }'   # spacing, escapes and trailing zero must survive
+    assert client.verify_webhook(headers, raw) is True
+    sent = [r for r in seen if r.url.path.endswith("verify-webhook-signature")][0].content
+    assert b'"webhook_event": ' + raw + b"}" in sent
+    body = json.loads(sent)
+    assert body["webhook_id"] == "WH-123" and body["webhook_event"]["id"] == "WH-EVENT" and body["transmission_sig"] == "sig"
+    assert client.verify_webhook({"PayPal-Auth-Algo": "x"}, b"{}") is False          # missing headers => rejected
 
 
 def test_paypal_errors_expose_issue_codes_not_secrets():

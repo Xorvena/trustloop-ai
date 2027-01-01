@@ -20,7 +20,7 @@ def policy_out(p: Policy, merchants: list[str], blocked: list[str] | None = None
 
 
 def proposal_out(p: PurchaseProposal, governance: dict | None = None) -> ProposalOut:
-    return ProposalOut(governance=governance, id=p.id, agent_id=p.agent.agent_code, agent_name=p.agent.name, product_id=p.product_id,
+    return ProposalOut(governance=governance, payment_order_status=p.payment_order.status if p.payment_order else None, id=p.id, agent_id=p.agent.agent_code, agent_name=p.agent.name, product_id=p.product_id,
                        product_name=p.product_name, merchant=p.merchant, category=p.category, amount=p.amount, currency=p.currency,
                        state=p.state, decision=p.decision, decision_explanation=p.decision_explanation or {},
                        risk=RiskOut.model_validate(p.risk) if p.risk else None, request_text=p.request_text,

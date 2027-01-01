@@ -4,8 +4,8 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text,
-                        UniqueConstraint, event)
+from sqlalchemy import (JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text,
+                        UniqueConstraint, event, false)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.session import Base
@@ -160,6 +160,13 @@ class Product(Base):
     source: Mapped[str] = mapped_column(String(40), default="curated_static_catalog")
 
 
+class ScheduleMixin:
+    """Persistent, multi-instance-safe retry schedule (see payments/schedule.py). NULL next_check_at = due now."""
+    next_check_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
+    check_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    claim_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
 class PurchaseProposal(Base):
     __tablename__ = "purchase_proposals"
     __table_args__ = (Index("ix_proposal_user_state", "user_id", "state"),)
@@ -185,6 +192,7 @@ class PurchaseProposal(Base):
 
     agent: Mapped[Agent] = relationship(lazy="joined")
     risk: Mapped["RiskAssessment | None"] = relationship(back_populates="proposal", uselist=False, lazy="joined")
+    payment_order: Mapped["PaymentOrder | None"] = relationship(uselist=False, viewonly=True)
 
 
 class RiskAssessment(Base):
@@ -225,8 +233,11 @@ class Approval(Base):
     proposal: Mapped[PurchaseProposal] = relationship(lazy="joined")
 
 
-class PaymentOrder(Base):
+class PaymentOrder(ScheduleMixin, Base):
     __tablename__ = "payment_orders"
+    __table_args__ = (Index("ix_payment_orders_status_next_check_at", "status", "next_check_at"),)
+    refund_watch_until: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
+    refund_watch_closed_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     proposal_id: Mapped[str] = mapped_column(ForeignKey("purchase_proposals.id"), unique=True, index=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
@@ -258,6 +269,74 @@ class WebhookEvent(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)  # PayPal event id => dedupe
     event_type: Mapped[str] = mapped_column(String(80))
     received_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
+    outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)  # processed|ignored|review
+    resource_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class Refund(ScheduleMixin, Base):
+    """One PayPal refund of a transaction. Ownership and capture id come from the transaction."""
+    __tablename__ = "refunds"
+    __table_args__ = (
+        UniqueConstraint("paypal_refund_id", name="uq_refunds_paypal_refund_id"),
+        CheckConstraint("amount > 0", name="ck_refunds_amount_positive"),
+        CheckConstraint("length(currency) = 3 AND currency = upper(currency)", name="ck_refunds_currency_code"),
+        CheckConstraint("status IN ('PENDING','COMPLETED','FAILED','CANCELLED','MISMATCH')", name="ck_refunds_status"),
+        CheckConstraint("check_attempts >= 0", name="ck_refunds_check_attempts"),
+        Index("ix_refunds_status_next_check_at", "status", "next_check_at"),
+    )
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    transaction_id: Mapped[str] = mapped_column(ForeignKey("transactions.id"), index=True)
+    paypal_refund_id: Mapped[str] = mapped_column(String(64))
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    currency: Mapped[str] = mapped_column(String(3))
+    status: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow, onupdate=utcnow)
+
+
+class ReconciliationIssue(ScheduleMixin, Base):
+    """Something a person or a later check must look at. Reopened (generation + 1) when it recurs."""
+    __tablename__ = "reconciliation_issues"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_reconciliation_issues_dedupe_key"),
+        CheckConstraint("status IN ('OPEN','RESOLVED','DISMISSED')", name="ck_reconciliation_issues_status"),
+        CheckConstraint("occurrences > 0", name="ck_reconciliation_issues_occurrences"),
+        Index("ix_reconciliation_issues_status_next_check_at", "status", "next_check_at"),
+    )
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    dedupe_key: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), default="OPEN")
+    generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    proposal_id: Mapped[str | None] = mapped_column(ForeignKey("purchase_proposals.id"), nullable=True, index=True)
+    webhook_event_id: Mapped[str | None] = mapped_column(ForeignKey("webhook_events.id"), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    auto_retry: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    occurrences: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    first_seen_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
+
+class NotificationOutbox(ScheduleMixin, Base):
+    """Durable alert delivery. No e-mail address is stored; it is resolved when sending."""
+    __tablename__ = "notification_outbox"
+    __table_args__ = (
+        UniqueConstraint("issue_id", "generation", "audience", name="uq_notification_outbox_issue_generation_audience"),
+        CheckConstraint("status IN ('PENDING','SENT')", name="ck_notification_outbox_status"),
+        CheckConstraint("audience IN ('owner','ops')", name="ck_notification_outbox_audience"),
+        Index("ix_notification_outbox_status_next_check_at", "status", "next_check_at"),
+    )
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    issue_id: Mapped[str] = mapped_column(ForeignKey("reconciliation_issues.id"))
+    generation: Mapped[int] = mapped_column(Integer)
+    audience: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    last_error: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
 
 
 class TrustSnapshot(Base):

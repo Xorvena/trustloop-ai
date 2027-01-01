@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ErrorState, Skeleton, useToast } from "@/components/shared/ui";
 import { api, ApiError } from "@/lib/api";
+import { unresolvedLabel } from "@/lib/payment";
 
 interface PayPalConfig { client_id: string | null; currency: string; configured: boolean; inr_rate: string; environment: string; disable_funding?: string }
 interface PayPalButtons { render: (el: HTMLElement) => Promise<void>; close: () => void }
@@ -19,22 +20,44 @@ export function PayPalCheckout({ proposalId, onDone }: { proposalId: string; onD
   useEffect(() => { doneRef.current = onDone; });
   const [cfg, setCfg] = useState<PayPalConfig | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The order's current status, asked from the backend (which stays authoritative: it refuses a second checkout anyway).
+  const [order, setOrder] = useState<{ id: string; status: string | null } | null>(null);
+  const known = order?.id === proposalId;
+  const blocked = known ? unresolvedLabel(order.status) : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    api<{ payment_order_status?: string | null }>(`/api/proposals/${proposalId}`)
+      .then((p) => { if (!cancelled) setOrder({ id: proposalId, status: p?.payment_order_status ?? null }); })
+      .catch(() => { if (!cancelled) setOrder({ id: proposalId, status: null }); });
+    return () => { cancelled = true; };
+  }, [proposalId]);
 
   useEffect(() => { api<PayPalConfig>("/api/payments/config").then(setCfg).catch((e) => setError(e.message)); }, []);
 
   useEffect(() => {
-    if (!cfg?.configured || !cfg.client_id) return;
+    if (!cfg?.configured || !cfg.client_id || !known || blocked) return;
     let buttons: PayPalButtons | null = null;
     let cancelled = false;
     const mount = async () => {
       if (cancelled || !window.paypal || !box.current) return;
       buttons = window.paypal.Buttons({
         style: { layout: "vertical", shape: "rect", label: "pay", tagline: false },
-        createOrder: async () => (await api<{ paypal_order_id: string }>("/api/payments/create-order", { method: "POST", body: { proposal_id: proposalId } })).paypal_order_id,
+        createOrder: async () => {
+          try {
+            return (await api<{ paypal_order_id: string }>("/api/payments/create-order", { method: "POST", body: { proposal_id: proposalId } })).paypal_order_id;
+          } catch (e) {
+            if (e instanceof ApiError && ["payment_in_flight", "capture_in_progress"].includes(e.code)) setOrder({ id: proposalId, status: "CAPTURING" });
+            throw e;
+          }
+        },
         onApprove: async (d, actions) => {
           try {
             const r = await api<{ already_captured: boolean; payment_status?: string }>("/api/payments/capture", { method: "POST", body: { paypal_order_id: d.orderID } });
-            if (r.payment_status === "PENDING") toast("err", "Payment is not confirmed yet. Do not pay again; check Transactions shortly.");
+            if (r.payment_status === "PENDING") {
+              toast("err", "Payment is not confirmed yet. Do not pay again; check Transactions shortly.");
+              setOrder({ id: proposalId, status: "UNKNOWN" });
+            }
             else toast("ok", r.already_captured ? "Payment was already captured." : "Payment captured and verified by the backend.");
           } catch (e) {
             toast("err", e instanceof ApiError ? e.message : "Capture failed");
@@ -63,10 +86,11 @@ export function PayPalCheckout({ proposalId, onDone }: { proposalId: string; onD
       if (!existing) document.body.appendChild(s);
     }
     return () => { cancelled = true; try { buttons?.close(); } catch { /* ignore */ } };
-  }, [cfg, proposalId, toast]);
+  }, [cfg, proposalId, toast, known, blocked]);
 
+  if (blocked) return <p className="rounded-lg bg-amber-500/10 p-3 text-xs text-slate-300"><b>{blocked}.</b> Do not pay again. See Transactions for the latest status.</p>;
   if (error) return <ErrorState message={error} />;
-  if (!cfg) return <Skeleton className="h-24 w-full" />;
+  if (!cfg || !known) return <Skeleton className="h-24 w-full" />;
   if (!cfg.configured) return <ErrorState message="PayPal sandbox credentials are not configured on the backend (PAYPAL_CLIENT_ID / PAYPAL_CLIENT_SECRET). Payment is unavailable until they are set." />;
   return (
     <div>
